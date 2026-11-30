@@ -152,11 +152,11 @@ def test_reuses_legacy_hostpath(apply, monkeypatch):
     assert pod == apply_with(enable_log_sidecar=True)
 
 
-def test_derives_container_path_without_creating_hostpath(apply, monkeypatch):
+def test_uses_default_sidecar_path_without_creating_hostpath(apply, monkeypatch):
     apply_with, _, _ = apply
     monkeypatch.setattr(plugin_api.CONF, 'enable_host_path', 'true')
     deployment_path = '/data/app/aim-backen/'
-    path = '/data/app/aim-backen/logs'
+    path = '/logs'
     pod = apply_with(enable_log_sidecar=True, deployment_path=deployment_path)
     app, exporter = pod['spec']['containers']
     app_mount = {'name': sidecar.SHARED_VOLUME_NAME, 'mountPath': path, 'readOnly': False}
@@ -170,17 +170,23 @@ def test_derives_container_path_without_creating_hostpath(apply, monkeypatch):
     assert disabled == apply_with(enable_log_sidecar=False, deployment_path=deployment_path)
 
 
-def test_explicit_log_path_takes_priority_over_deployment_path(apply):
+@pytest.mark.parametrize('deployment_path', [None, '/data/app/aim-backen'])
+def test_sidecar_mounts_explicit_log_path(apply, monkeypatch, deployment_path):
     apply_with, _, _ = apply
-    pod = apply_with(enable_log_sidecar=True, log_path='/custom/logs', deployment_path='/data/app/aim-backen')
+    monkeypatch.setattr(plugin_api.CONF, 'enable_host_path', 'true')
+    pod = apply_with(enable_log_sidecar=True, log_path='/custom/logs', deployment_path=deployment_path)
     app, exporter = pod['spec']['containers']
-    assert exporter['volumeMounts'][0]['mountPath'] == '/custom/logs'
+    app_mount = {'name': sidecar.SHARED_VOLUME_NAME, 'mountPath': '/custom/logs', 'readOnly': False}
+    assert app_mount in app['volumeMounts']
+    assert exporter['volumeMounts'][0] == dict(app_mount, readOnly=True)
     assert {'name': '__FILE_LOG_PATH__', 'value': '/custom/logs/*.log'} in app['env']
+    assert not any('hostPath' in volume for volume in pod['spec']['volumes'])
+    assert pod == apply_with(enable_log_sidecar=True, deployment_path='/different/deployment')
 
 
-def test_reuses_volume_covering_derived_path(apply):
+def test_reuses_volume_covering_explicit_log_path(apply):
     apply_with, _, _ = apply
-    pod = apply_with(enable_log_sidecar=True, deployment_path='/data/app/aim-backen',
+    pod = apply_with(enable_log_sidecar=True, log_path='/data/app/aim-backen/logs',
                      volumes=[{'name': 'shared-data', 'type': 'emptyDir', 'mountPath': '/data/app'}])
     app, exporter = pod['spec']['containers']
     assert app['volumeMounts'][0]['mountPath'] == '/data/app'
@@ -190,20 +196,20 @@ def test_reuses_volume_covering_derived_path(apply):
     assert not any(volume['name'] == sidecar.SHARED_VOLUME_NAME for volume in pod['spec']['volumes'])
 
 
-def test_legacy_hostpath_keeps_original_mount_when_derived_path_differs(apply, monkeypatch):
+def test_legacy_hostpath_keeps_original_mount_when_explicit_path_differs(apply, monkeypatch):
     apply_with, _, _ = apply
     monkeypatch.setattr(plugin_api.CONF, 'enable_host_path', 'true')
     deployment_path = '/data/app/aim-backen'
-    legacy = apply_with(deployment_path=deployment_path)['spec']['containers'][0]
+    legacy = apply_with(enable_log_sidecar=False, deployment_path=deployment_path)['spec']['containers'][0]
     legacy_mount = {'name': 'instance-logs', 'mountPath': '/logs', 'readOnly': False}
     assert legacy_mount in legacy['volumeMounts']
     assert {'name': '__FILE_LOG_PATH__', 'value': '/logs/*.log'} in legacy['env']
-    enabled = apply_with(enable_log_sidecar=True, deployment_path=deployment_path)
+    enabled = apply_with(enable_log_sidecar=True, log_path='/custom/logs', deployment_path=deployment_path)
     app, exporter = enabled['spec']['containers']
     assert legacy_mount in app['volumeMounts']
     assert {'name': 'instance-logs', 'hostPath': {'path': deployment_path + '/logs', 'type': 'DirectoryOrCreate'}} in enabled['spec']['volumes']
     assert exporter['volumeMounts'][0]['name'] == sidecar.SHARED_VOLUME_NAME
-    assert exporter['volumeMounts'][0]['mountPath'] == deployment_path + '/logs'
+    assert exporter['volumeMounts'][0]['mountPath'] == '/custom/logs'
     assert enabled == apply_with(deployment_path=deployment_path)
 
 
@@ -227,7 +233,7 @@ def test_statefulset_applies_sidecar_after_pvc_reconciliation(apply):
      sidecar.CACHE_VOLUME_NAME),
     ({'volumes': [{'name': 'read-only', 'type': 'emptyDir', 'mountPath': '/logs', 'readOnly': True}]}, 'read-only'),
     ({'volumes': [{'name': 'nested', 'type': 'emptyDir', 'mountPath': '/logs/nested'}]}, 'nested'),
-    ({'deployment_path': 'relative/app'}, 'expected an absolute log directory'),
+    ({'log_path': 'relative/app'}, 'expected an absolute log directory'),
 ])
 def test_invalid_sidecar_configuration_is_rejected_before_workload_write(apply, parameters, message):
     apply_with, client, _ = apply

@@ -61,18 +61,12 @@ def resolve_log_data(data, enabled, existing):
     if enabled is None:
         return data
     path = (data.get('log_path') or '').strip()
-    attribute = 'log_path'
-    if not path and enabled:
-        deployment_path = (data.get('deployment_path') or '').strip()
-        if deployment_path:
-            path = posixpath.join(deployment_path, 'logs')
-            attribute = 'deployment_path'
-    if not path and not enabled and existing is not None:
+    if not path and existing is not None:
         path = (existing.metadata.annotations or {}).get(LOG_PATH_ANNOTATION)
     path = path or '/logs'
     normalized = _normalize(path)
     if not path.startswith('/') or '..' in path.split('/') or '\0' in path or normalized == '/':
-        raise exceptions.ValidationError(attribute=attribute, msg=_('expected an absolute log directory below /'))
+        raise exceptions.ValidationError(attribute='log_path', msg=_('expected an absolute log directory below /'))
     return dict(data, log_path=normalized)
 
 

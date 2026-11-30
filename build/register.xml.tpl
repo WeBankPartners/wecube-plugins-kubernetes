@@ -173,11 +173,11 @@
                     <parameter datatype="string" mappingType="constant" required="N" description="package url(tar.gz)">packageUrl</parameter>
                     <parameter datatype="string" mappingType="constant" required="N" description="cmdb instance id">instanceId</parameter>
                     <parameter datatype="string" mappingType="constant" required="N" description="service port">port</parameter>
-                    <parameter datatype="string" mappingType="constant" required="N" description="instance deployment path for log mount">deployment_path</parameter>
+                    <parameter datatype="string" mappingType="constant" required="N" description="node deployment directory for the legacy automatic hostPath log mount">deployment_path</parameter>
                     <parameter datatype="string" mappingType="constant" required="N" description="process name for liveness probe">process_name</parameter>
                     <parameter datatype="string" mappingType="constant" required="N" description="process keyword for liveness probe">process_keyword</parameter>
                     <parameter datatype="string" mappingType="constant" required="N" description="deploy script to run before container starts">image_deploy_script</parameter>
-                    <parameter datatype="string" mappingType="constant" required="N" description="logs path for container">log_path</parameter>
+                    <parameter datatype="string" mappingType="constant" required="N" description="absolute log directory inside the container">log_path</parameter>
                     <parameter datatype="string" mappingType="constant" required="N" description="enable or disable log monitoring (true/false). Omission preserves the existing state">enable_log_sidecar</parameter>
                     <parameter datatype="object" mappingType="constant" required="N" multiple="Y" description="deployment metadata annotations in JSON format, e.g. [{&quot;key1&quot;:&quot;value1&quot;,&quot;key2&quot;:&quot;value2&quot;}]">annotations</parameter>
                     <parameter datatype="string" mappingType="constant" required="N" description="wait until pods are ready before return, default true">wait_for_ready</parameter>
@@ -268,11 +268,11 @@
                     <parameter datatype="string" mappingType="constant" required="N" description="volumes(comma separated paths or json)">volumes</parameter>
                     <parameter datatype="string" mappingType="constant" required="N" description="package url(tar.gz)">packageUrl</parameter>
                     <parameter datatype="string" mappingType="constant" required="N" description="cmdb instance id">instanceId</parameter>
-                    <parameter datatype="string" mappingType="constant" required="N" description="instance deployment path for log mount">deployment_path</parameter>
+                    <parameter datatype="string" mappingType="constant" required="N" description="node deployment directory for the legacy automatic hostPath log mount">deployment_path</parameter>
                     <parameter datatype="string" mappingType="constant" required="N" description="process name for liveness probe">process_name</parameter>
                     <parameter datatype="string" mappingType="constant" required="N" description="process keyword for liveness probe">process_keyword</parameter>
                     <parameter datatype="string" mappingType="constant" required="N" description="deploy script to run before container starts">image_deploy_script</parameter>
-                    <parameter datatype="string" mappingType="constant" required="N" description="logs path for container">log_path</parameter>
+                    <parameter datatype="string" mappingType="constant" required="N" description="absolute log directory inside the container">log_path</parameter>
                     <parameter datatype="string" mappingType="constant" required="N" description="enable or disable log monitoring (true/false). Omission preserves the existing state">enable_log_sidecar</parameter>
                     <parameter datatype="string" mappingType="constant" required="N" multiple="Y" description="block storage guid (mount_path is auto-fetched from CMDB)">block_storage</parameter>
                     <parameter datatype="string" mappingType="constant" required="N" multiple="Y" description="shared pvc guid list (references existing shared PVCs, all pods mount the same PVC)">shared_block_storage</parameter>

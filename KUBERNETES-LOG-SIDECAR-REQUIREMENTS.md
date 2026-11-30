@@ -12,7 +12,7 @@ WeCube 通过 Kubernetes 插件部署 Deployment 和 StatefulSet。需要采集�
 | --- | --- |
 | 生效接口 | `POST /kubernetes/v1/deployments/apply` 和 `POST /kubernetes/v1/statefulsets/apply` |
 | 开关 | 新增可选入参 `enable_log_sidecar`，默认 `false`。通过 WeCube 编排开启的部署，在后续每次 `apply` 时继续传 `true`。在两个接口的插件注册描述和请求校验中声明该字段。 |
-| 容器日志目录 | 启用时优先使用显式的 `log_path`，其次使用 `deployment_path` 下的 `logs` 子目录，两者均为空时使用 `/logs`。应用和 exporter 使用同一个目录，`__FILE_LOG_PATH__` 使用该目录下的 `*.log`。 |
+| 容器日志目录 | 启用时通过 `log_path` 指定容器内的绝对日志目录。省略时沿用 workload 已记录的目录，无记录时使用 `/logs`。应用和 exporter 使用同一个目录，`__FILE_LOG_PATH__` 使用该目录下的 `*.log`。 |
 | 发现标签 | 在启用时向 `spec.template.metadata.labels` 写入 `wecube.io/log-monitor: enabled`。标签用于 Pod 发现，模板构建时保持原有 workload 和 Service selector。 |
 | 部署标识 | 向 `spec.template.metadata.annotations` 写入 `wecube.io/log-monitor-workload-id`，值来自现有 `correlation_id`，保留标识原值。编排用同一个值注册业务日志配置，Monitor 用集群、namespace 和该标识匹配。 |
 
@@ -33,7 +33,7 @@ WeCube 通过 Kubernetes 插件部署 Deployment 和 StatefulSet。需要采集�
 ### 日志共享与规则缓存
 
 1. **优先复用已有日志卷。** 按 `log_path` 查找应用容器的有效可写挂载。找到后将同一个卷以同一路径只读挂载给 exporter，并保留 `subPath` 或 `subPathExpr`（如已配置）。现有 `instance-logs`、日志 PVC 和 Pod 级日志卷均按此规则处理。StatefulSet 以最终有效的 PVC 模板和挂载为准。已有挂载占用该目录但无法用作共享日志卷时，报出冲突和原挂载来源。
-2. **没有日志卷时创建 Pod 级 `emptyDir`。** 应用读写解析出的容器日志目录，exporter 在同一路径只读。`deployment_path` 推导容器目录时无须新增节点挂载。原有自动 `hostPath` 仍受 `KUBERNETES_ENABLE_HOST_PATH` 控制，启用采集时可继续使用存量挂载。应用部署配置应把实际日志写到共享目录中。`emptyDir` 随 Pod 结束，Pod 被替换时会得到新目录。
+2. **没有日志卷时创建 Pod 级 `emptyDir`。** 应用读写解析出的容器日志目录，exporter 在同一路径只读。传统自动 `hostPath` 由 `KUBERNETES_ENABLE_HOST_PATH` 控制，节点侧目录为 `deployment_path` 下的 `logs` 子目录。启用采集时可继续复用存量挂载。应用部署配置应把实际日志写到共享目录中。`emptyDir` 随 Pod 结束，Pod 被替换时会得到新目录。
 3. **给 exporter 提供独立可写卷。** 用单独的 `emptyDir` 挂载 `/app/monitor/data`，保存下发的规则缓存。配置包、业务日志和规则缓存分别使用各自的卷。
 4. **确认权限与副本隔离。** 沿用现有 Pod `fsGroup: 10001`。exporter 以 `65534:65534` 运行，需要能遍历日志目录、读取新建及轮转后的文件，并写入自己的缓存目录。复用 `hostPath` 时用节点上的实际目录权限验证。多个副本共用存储时，日志路径应按副本隔离，避免同一文件被重复采集。
 
