@@ -5,6 +5,8 @@ from __future__ import absolute_import
 import logging
 import time
 import hashlib
+from copy import deepcopy
+from urllib.parse import parse_qs, urlsplit
 
 from talos.core import config
 from talos.core.i18n import _
@@ -4547,15 +4549,7 @@ class SharedPVC:
 
 
 class PackageDeploy:
-    """
-    包部署：通过 K8s Job + init-container 镜像，将远程 tar.gz 包下载并解压到共享 PVC 的指定目录。
-
-    共享 PVC 通过 volumes/volumeMounts 挂载到容器内的 /mnt/pvc，
-    target_path 是 PVC 内部的相对路径（挂载点为 /mnt/pvc），
-    因此实际解压路径为 /mnt/pvc/<target_path>。
-
-    Job 命名规则：使用 name + correlation_id 的哈希截断，保证 DNS-1035 合规且唯一。
-    """
+    """Download a package into a standalone PVC or a StatefulSet claim template's current PVCs."""
 
     # Job 等待超时（秒）
     JOB_WAIT_TIMEOUT = 600
@@ -4580,20 +4574,96 @@ class PackageDeploy:
         k8s_auth = k8s.AuthToken(api_server, cluster_info['token'])
         return k8s.Client(k8s_auth), cluster_info
 
-    def _build_job_name(self, correlation_id):
-        """
-        生成 Job 名称，规则：pkg-deploy-<hash_8>
-        直接基于 correlation_id 生成，保证 DNS-1035 合规且唯一。
-        """
-        suffix = hashlib.md5(correlation_id.encode('utf-8')).hexdigest()[:8]
+    def _build_job_name(self, correlation_id, pvc_name=None):
+        if pvc_name is None:
+            # Preserve the Job name returned by the standalone PVC API.
+            suffix = hashlib.md5(correlation_id.encode('utf-8')).hexdigest()[:8]
+        else:
+            identity = '%s\n%s' % (correlation_id, pvc_name)
+            suffix = hashlib.sha256(identity.encode('utf-8')).hexdigest()[:16]
         return 'pkg-deploy-%s' % suffix
+
+    def _target_pvcs(self, k8s_client, namespace, pvc_name):
+        pvc = k8s_client.get_pvc(pvc_name, namespace)
+        if pvc is None:
+            raise exceptions.ValidationError(
+                attribute='pvc_name', msg='PVC %s/%s does not exist' % (namespace, pvc_name))
+
+        _, separator, ordinal_text = pvc_name.rpartition('-')
+        matches = []
+        if separator and ordinal_text.isascii() and ordinal_text.isdecimal():
+            ordinal = int(ordinal_text)
+            for statefulset in k8s_client.list_statefulset(namespace).items:
+                spec = statefulset.spec
+                start = getattr(getattr(spec, 'ordinals', None), 'start', None) or 0
+                replicas = 1 if spec.replicas is None else spec.replicas
+                for template in spec.volume_claim_templates or []:
+                    prefix = '%s-%s-' % (template.metadata.name, statefulset.metadata.name)
+                    if pvc_name == '%s%d' % (prefix, ordinal):
+                        matches.append((prefix, range(start, start + replicas)))
+
+        if not matches:
+            return [pvc], False
+        if len(matches) != 1:
+            raise exceptions.ValidationError(
+                attribute='pvc_name', msg='PVC %s matches more than one StatefulSet claim template' % pvc_name)
+        prefix, ordinals = matches[0]
+        if ordinal not in ordinals:
+            raise exceptions.ValidationError(
+                attribute='pvc_name', msg='PVC %s is outside the current StatefulSet replica range' % pvc_name)
+
+        names = ['%s%d' % (prefix, index) for index in ordinals]
+        claims = {item.metadata.name: item for item in k8s_client.list_pvc(namespace).items}
+        missing = [name for name in names if name not in claims]
+        if missing:
+            raise exceptions.ValidationError(
+                attribute='pvc_name', msg='StatefulSet PVCs do not exist yet: %s' % ', '.join(missing))
+        return [claims[name] for name in names], True
+
+    def _target_nodes(self, k8s_client, namespace, pvcs):
+        single_node_claims = {}
+        for pvc in pvcs:
+            name = pvc.metadata.name
+            if pvc.metadata.deletion_timestamp:
+                raise exceptions.ValidationError(attribute='pvc_name', msg='PVC %s is terminating' % name)
+            if getattr(pvc.spec, 'volume_mode', None) == 'Block':
+                raise exceptions.ValidationError(attribute='pvc_name', msg='PVC %s has no filesystem' % name)
+            modes = set(pvc.spec.access_modes or [])
+            if 'ReadWriteMany' in modes:
+                continue
+            if not modes.intersection({'ReadWriteOnce', 'ReadWriteOncePod'}):
+                raise exceptions.ValidationError(attribute='pvc_name', msg='PVC %s is not writable' % name)
+            single_node_claims[name] = modes
+
+        nodes = {}
+        if single_node_claims:
+            for pod in k8s_client.list_pod(namespace).items:
+                if pod.status.phase in ('Succeeded', 'Failed'):
+                    continue
+                for volume in pod.spec.volumes or []:
+                    claim = volume.persistent_volume_claim
+                    if not claim or claim.claim_name not in single_node_claims:
+                        continue
+                    name = claim.claim_name
+                    if 'ReadWriteOncePod' in single_node_claims[name]:
+                        raise exceptions.ValidationError(
+                            attribute='pvc_name',
+                            msg='ReadWriteOncePod PVC %s is in use by Pod %s' % (name, pod.metadata.name))
+                    node = pod.spec.node_name
+                    if not node:
+                        continue
+                    if name in nodes and nodes[name] != node:
+                        raise exceptions.ValidationError(
+                            attribute='pvc_name', msg='ReadWriteOnce PVC %s has Pods on different nodes' % name)
+                    nodes[name] = node
+        return nodes
 
     def to_resource(self, data, k8s_client, cluster_info):
         LOG.info('[PackageDeploy][to_resource] ---- building Job manifest ----')
         LOG.info('[PackageDeploy][to_resource] input: correlation_id=%s, namespace=%s, '
-                 'pvc_name=%s, package_url=%s, target_path=%s',
+                 'pvc_name=%s, target_path=%s',
                  data.get('correlation_id'), data.get('namespace'),
-                 data.get('pvc_name'), data.get('package_url'), data.get('target_path'))
+                 data.get('pvc_name'), data.get('target_path'))
 
         job_name = self._build_job_name(data['correlation_id'])
         LOG.info('[PackageDeploy][to_resource] generated job_name=%s (from correlation_id=%s)',
@@ -4604,9 +4674,6 @@ class PackageDeploy:
         package_url = data['package_url']
         target_path = data.get('target_path') or ''
 
-        # 使用 busybox 镜像，通过内联 shell 脚本实现：
-        #   1. 用 wget + Bearer Token 下载 tar.gz 包
-        #   2. 解压到 PVC 挂载目录
         busybox_image = 'busybox:latest'
 
         # 从集群配置中读取私有仓库地址，拼接完整镜像地址
@@ -4642,47 +4709,52 @@ class PackageDeploy:
                      'private_registry=%s, has_username=%s, has_password=%s',
                      bool(private_registry), bool(image_pull_username), bool(image_pull_password))
 
-        # target_path：去除首尾斜杠，作为 PVC 内解压目标子目录（空则直接解压到 PVC 根目录）
-        raw_target_path = target_path
+        # target_path is relative to the claim's root.
         target_path = target_path.strip('/')
-        LOG.info('[PackageDeploy][to_resource] target_path: raw=%s -> normalized=%s',
-                 raw_target_path, target_path)
+        if '..' in target_path.split('/'):
+            raise exceptions.ValidationError(attribute='target_path', msg='path must stay inside the PVC')
 
-        # PVC 挂载到容器内固定路径 /mnt/pvc，解压目标为 /mnt/pvc/<target_path>
+        # The Job mounts the whole claim at /mnt/pvc.
         PVC_MOUNT_PATH = '/mnt/pvc'
         extract_dir = ('%s/%s' % (PVC_MOUNT_PATH, target_path)).rstrip('/')
         LOG.info('[PackageDeploy][to_resource] PVC %s -> mountPath=%s, extract_dir=%s',
                  pvc_name, PVC_MOUNT_PATH, extract_dir)
 
-        # 通过子系统身份登录获取 Bearer Token，注入给 busybox 容器使用
-        # token 在 Job 提交前获取，Job 实际执行时通过环境变量读取
-        from wecubek8s.common import wecube as wecube_mod
-        wecube_client = wecube_mod.WeCubeClient(CONF.wecube.base_url, None)
-        subsystem_token = wecube_client.login_subsystem(set_self=False) or ''
-        LOG.info('[PackageDeploy][to_resource] obtained subsystem token (prefix=%s...)',
-                 subsystem_token[:20] if subsystem_token else 'None')
+        # S3 presigned URLs already carry their own authorization.
+        query = parse_qs(urlsplit(package_url).query)
+        subsystem_token = ''
+        if not {'X-Amz-Algorithm', 'X-Amz-Signature'}.issubset(query):
+            from wecubek8s.common import wecube as wecube_mod
+            wecube_client = wecube_mod.WeCubeClient(CONF.wecube.base_url, None)
+            subsystem_token = wecube_client.login_subsystem(set_self=False) or ''
 
-        # busybox 内联脚本：
-        #   1. 创建目标目录
-        #   2. 将目标目录中所有文件（不含子目录）移动到 bak_yyyymmdd/ 备份目录
-        #   3. 使用 wget --header 携带 Bearer Token 下载新包到目标目录
+        # Stage the download on the same filesystem as the final file.
         inline_script = (
             'set -e; '
-            'echo "=== PackageDeploy Job start ==="; '
             'mkdir -p "$EXTRACT_DIR"; '
+            'case "$(cd "$EXTRACT_DIR" && pwd -P)/" in /mnt/pvc/*) ;; *) exit 1 ;; esac; '
+            'FILENAME=$(basename "${PACKAGE_URL%%\\?*}"); '
+            'case "$FILENAME" in ""|.|..|/) exit 1 ;; esac; '
+            'STAGE_DIR=$(mktemp -d "$EXTRACT_DIR/.package-download.XXXXXX"); '
+            'trap \'rm -rf -- "$STAGE_DIR"\' EXIT; '
+            'set -- -O "$STAGE_DIR/$FILENAME" "$PACKAGE_URL"; '
+            'if [ -n "$PACKAGE_TOKEN" ]; then set -- --header="Authorization: Bearer $PACKAGE_TOKEN" "$@"; fi; '
+            'wget "$@"; '
+            'test -s "$STAGE_DIR/$FILENAME"; '
+            'LOCK_DIR="$EXTRACT_DIR/.package-deploy"; '
+            'test ! -L "$LOCK_DIR"; mkdir -p "$LOCK_DIR"; '
+            'test ! -L "$LOCK_DIR/lock"; exec 9>>"$LOCK_DIR/lock"; flock -x 9; '
+            'DEST="$EXTRACT_DIR/$FILENAME"; '
+            'if [ -e "$DEST" ]; then test -f "$DEST"; fi; '
+            'test ! -L "$DEST"; '
             'BAK_DATE=$(date +%Y%m%d); '
             'BAK_DIR="$EXTRACT_DIR/bak_${BAK_DATE}"; '
+            'test ! -L "$BAK_DIR"; '
             'mkdir -p "$BAK_DIR"; '
-            'echo "Backing up existing files to $BAK_DIR ..."; '
-            'find "$EXTRACT_DIR" -maxdepth 1 -type f -exec mv {} "$BAK_DIR/" \\; ; '
-            'echo "Backup done."; '
-            'echo "Downloading: $PACKAGE_URL"; '
-            'FILENAME=$(basename "$PACKAGE_URL" | sed "s/?.*//"); '
-            'echo "Target file: $EXTRACT_DIR/$FILENAME"; '
-            'wget --header="Authorization: Bearer $PACKAGE_TOKEN" '
-            '     -O "$EXTRACT_DIR/$FILENAME" "$PACKAGE_URL" && '
-            'echo "Download OK: $EXTRACT_DIR/$FILENAME"; '
-            'echo "=== PackageDeploy Job done ==="'
+            'find "$EXTRACT_DIR" -maxdepth 1 -type f '
+            '-exec sh -c \'mv -- "$@" "$0"\' "$BAK_DIR/" {} +; '
+            'mv -- "$STAGE_DIR/$FILENAME" "$DEST"; '
+            'echo "Download OK: $DEST"'
         )
         LOG.info('[PackageDeploy][to_resource] inline_script prepared, extract_dir=%s', extract_dir)
 
@@ -4734,6 +4806,7 @@ class PackageDeploy:
             'spec': {
                 # Job 完成后保留 3600 秒自动清理
                 'ttlSecondsAfterFinished': 3600,
+                'activeDeadlineSeconds': self.JOB_WAIT_TIMEOUT,
                 'backoffLimit': 0,
                 'template': {
                     'metadata': {
@@ -4752,122 +4825,115 @@ class PackageDeploy:
         LOG.info('[PackageDeploy][to_resource] ---- manifest build complete ----')
         return manifest, job_name
 
-    def apply(self, data):
-        LOG.info('[PackageDeploy] ===== apply start =====')
-        LOG.info('[PackageDeploy] request params: cluster=%s, namespace=%s, pvc_name=%s, '
-                 'package_url=%s, target_path=%s, correlation_id=%s',
-                 data.get('cluster'), data.get('namespace'),
-                 data.get('pvc_name'), data.get('package_url'), data.get('target_path'),
-                 data.get('correlation_id'))
+    @staticmethod
+    def _job_status(job):
+        if job is None:
+            return 'Unknown'
+        conditions = {condition.type for condition in (getattr(job.status, 'conditions', None) or [])
+                      if condition.status == 'True'}
+        if 'Complete' in conditions:
+            return 'Succeeded'
+        if 'Failed' in conditions:
+            return 'Failed'
+        return 'Running'
 
-        LOG.info('[PackageDeploy] Step 1: Getting k8s client for cluster=%s', data.get('cluster'))
-        k8s_client, cluster_info = self._get_k8s_client(data)
-        LOG.info('[PackageDeploy] Step 1 done: cluster api_server=%s, private_registry=%s',
-                 cluster_info.get('api_server'), cluster_info.get('private_registry'))
-
-        namespace = data['namespace']
-        LOG.info('[PackageDeploy] Step 2: Ensuring namespace=%s exists', namespace)
-        k8s_client.ensure_namespace(namespace)
-        LOG.info('[PackageDeploy] Step 2 done: namespace=%s ensured', namespace)
-
-        LOG.info('[PackageDeploy] Step 3: Building Job manifest')
-        manifest, job_name = self.to_resource(data, k8s_client, cluster_info)
-        LOG.info('[PackageDeploy] Step 3 done: job_name=%s', job_name)
-
-        LOG.info('[PackageDeploy] Step 4: Checking if Job %s/%s already exists', namespace, job_name)
-        existing_job = k8s_client.get_job(job_name, namespace)
-        if existing_job is not None:
-            existing_status = existing_job.status
-            existing_conditions = [c.type for c in (existing_status.conditions or [])] if existing_status else []
-            LOG.info('[PackageDeploy] Step 4: Job %s/%s already exists '
-                     '(active=%s, succeeded=%s, failed=%s, conditions=%s), deleting before recreate',
-                     namespace, job_name,
-                     existing_status.active if existing_status else None,
-                     existing_status.succeeded if existing_status else None,
-                     existing_status.failed if existing_status else None,
-                     existing_conditions)
-            k8s_client.delete_job(job_name, namespace)
-            LOG.info('[PackageDeploy] Step 4: delete_job called, waiting for Job to disappear...')
-            for wait_idx in range(30):
+    def _start_job(self, k8s_client, manifest):
+        metadata = manifest['metadata']
+        name, namespace = metadata['name'], metadata['namespace']
+        existing = k8s_client.get_job(name, namespace)
+        if existing is not None:
+            if self._job_status(existing) == 'Running' and not existing.metadata.deletion_timestamp:
+                if (existing.metadata.annotations or {}).get('wecube-package-request') == (
+                        metadata['annotations']['wecube-package-request']):
+                    return existing.metadata.uid
+                raise exceptions.PluginError(message='PackageDeploy Job %s is already running a different request' % name)
+            if not existing.metadata.deletion_timestamp:
+                k8s_client.delete_job(name, namespace, body={
+                    'propagationPolicy': 'Foreground', 'preconditions': {'uid': existing.metadata.uid},
+                })
+            deadline = time.monotonic() + 60
+            while k8s_client.get_job(name, namespace) is not None:
+                if time.monotonic() >= deadline:
+                    raise exceptions.PluginError(message='Timed out waiting for PackageDeploy Job %s to be deleted' % name)
                 time.sleep(2)
-                if k8s_client.get_job(job_name, namespace) is None:
-                    LOG.info('[PackageDeploy] Step 4: Job %s/%s confirmed deleted after %ds',
-                             namespace, job_name, (wait_idx + 1) * 2)
-                    break
+        return k8s_client.create_job(namespace, manifest).metadata.uid
+
+    def _wait_for_jobs(self, k8s_client, namespace, jobs):
+        pending = dict(jobs)
+        outcomes = {}
+        deadline = time.monotonic() + self.JOB_WAIT_TIMEOUT
+        while pending:
+            for pvc_name, (job_name, job_uid) in list(pending.items()):
+                job = k8s_client.get_job(job_name, namespace)
+                status = self._job_status(job) if job and job.metadata.uid == job_uid else 'Unknown'
+                if status != 'Running':
+                    outcomes[pvc_name] = status
+                    del pending[pvc_name]
+            remaining = deadline - time.monotonic()
+            if not pending or remaining <= 0:
+                break
+            time.sleep(min(self.JOB_POLL_INTERVAL, remaining))
+        outcomes.update(dict.fromkeys(pending, 'Timeout'))
+        return outcomes
+
+    def apply(self, data):
+        k8s_client, cluster_info = self._get_k8s_client(data)
+        namespace = data['namespace']
+        k8s_client.ensure_namespace(namespace)
+        pvcs, per_replica = self._target_pvcs(k8s_client, namespace, data['pvc_name'])
+        nodes = self._target_nodes(k8s_client, namespace, pvcs)
+        base_manifest, _ = self.to_resource(data, k8s_client, cluster_info)
+
+        jobs = {}
+        failures = []
+        for pvc in pvcs:
+            pvc_name = pvc.metadata.name
+            job_name = self._build_job_name(data['correlation_id'], pvc_name if per_replica else None)
+            manifest = deepcopy(base_manifest)
+            metadata = manifest['metadata']
+            metadata['name'] = metadata['labels']['app'] = job_name
+            identity = '%s\n%s\n%s' % (pvc.metadata.uid, data['package_url'], data.get('target_path') or '/')
+            metadata['annotations'] = {
+                'wecube-package-request': hashlib.sha256(identity.encode('utf-8')).hexdigest(),
+            }
+            pod_template = manifest['spec']['template']
+            pod_template['metadata']['labels']['app'] = job_name
+            pod_spec = pod_template['spec']
+            pod_spec['volumes'][0]['persistentVolumeClaim']['claimName'] = pvc_name
+            if pvc_name in nodes:
+                pod_spec['affinity'] = {'nodeAffinity': {'requiredDuringSchedulingIgnoredDuringExecution': {
+                    'nodeSelectorTerms': [{'matchFields': [
+                        {'key': 'metadata.name', 'operator': 'In', 'values': [nodes[pvc_name]]},
+                    ]}],
+                }}}
+            try:
+                job_uid = self._start_job(k8s_client, manifest)
+            except exceptions.PluginError as exc:
+                failures.append('%s (%s): %s' % (pvc_name, job_name, exc))
             else:
-                LOG.warning('[PackageDeploy] Step 4: Job %s/%s may not be fully deleted after 60s, proceeding anyway',
-                            namespace, job_name)
-        else:
-            LOG.info('[PackageDeploy] Step 4: Job %s/%s does not exist, proceeding to create', namespace, job_name)
+                jobs[pvc_name] = (job_name, job_uid)
 
-        LOG.info('[PackageDeploy] Step 5: Creating Job %s/%s', namespace, job_name)
-        created_job = k8s_client.create_job(namespace, manifest)
-        LOG.info('[PackageDeploy] Step 5 done: Job %s/%s created, uid=%s',
-                 namespace, job_name, created_job.metadata.uid)
-
-        LOG.info('[PackageDeploy] Step 6: Waiting for Job %s/%s to complete (timeout=%ds, poll_interval=%ds)',
-                 namespace, job_name, self.JOB_WAIT_TIMEOUT, self.JOB_POLL_INTERVAL)
-        start_time = time.time()
-        job_status = 'Running'
-        poll_count = 0
-        while time.time() - start_time < self.JOB_WAIT_TIMEOUT:
-            time.sleep(self.JOB_POLL_INTERVAL)
-            poll_count += 1
-            final_job = k8s_client.get_job(job_name, namespace)
-            if final_job is None:
-                LOG.warning('[PackageDeploy] Step 6 [poll#%d]: Job %s/%s disappeared during wait',
-                            poll_count, namespace, job_name)
-                job_status = 'Unknown'
-                break
-            job_st = final_job.status
-            active = job_st.active or 0
-            succeeded = job_st.succeeded or 0
-            failed = job_st.failed or 0
-            conds = job_st.conditions or []
-            cond_types = [c.type for c in conds]
-            cond_detail = [(c.type, c.status, c.reason, c.message) for c in conds]
-            elapsed = time.time() - start_time
-            LOG.info('[PackageDeploy] Step 6 [poll#%d, %.1fs]: Job %s/%s status: '
-                     'active=%d, succeeded=%d, failed=%d, conditions=%s',
-                     poll_count, elapsed, namespace, job_name,
-                     active, succeeded, failed, cond_detail)
-            if 'Complete' in cond_types:
-                job_status = 'Succeeded'
-                LOG.info('[PackageDeploy] Step 6 [poll#%d]: Job %s/%s COMPLETED successfully',
-                         poll_count, namespace, job_name)
-                break
-            if 'Failed' in cond_types:
-                job_status = 'Failed'
-                LOG.error('[PackageDeploy] Step 6 [poll#%d]: Job %s/%s FAILED. conditions=%s',
-                          poll_count, namespace, job_name, cond_detail)
-                break
-        else:
-            job_status = 'Timeout'
-            LOG.error('[PackageDeploy] Step 6: Job %s/%s did NOT complete within %ds (polled %d times)',
-                      namespace, job_name, self.JOB_WAIT_TIMEOUT, poll_count)
-
-        elapsed_total = time.time() - start_time
-        LOG.info('[PackageDeploy] Step 6 done: job_status=%s, total_elapsed=%.1fs, poll_count=%d',
-                 job_status, elapsed_total, poll_count)
-
-        if job_status not in ('Succeeded',):
-            LOG.info('[PackageDeploy] Collecting Pod logs for failed/timeout Job %s/%s', namespace, job_name)
-            pod_logs = self._get_job_pod_logs(k8s_client, namespace, job_name)
-            LOG.error('[PackageDeploy] Job %s/%s final_status=%s. Pod logs:\n%s',
-                      namespace, job_name, job_status, pod_logs)
+        outcomes = self._wait_for_jobs(k8s_client, namespace, jobs)
+        for pvc_name, status in outcomes.items():
+            if status != 'Succeeded':
+                job_name, _ = jobs[pvc_name]
+                logs = self._get_job_pod_logs(k8s_client, namespace, job_name)
+                failures.append('%s (%s): %s. Pod logs: %s' % (pvc_name, job_name, status, logs))
+        if failures:
+            succeeded = ', '.join(name for name, status in outcomes.items() if status == 'Succeeded')
             raise exceptions.K8sCallError(
-                cluster=cluster_info.get('api_server', ''),
-                msg='PackageDeploy Job(%s/%s) %s. Pod logs: %s' % (namespace, job_name, job_status, pod_logs)
-            )
+                cluster=cluster_info['api_server'],
+                msg='PackageDeploy in %s. Succeeded PVCs: %s. Failures: %s' % (
+                    namespace, succeeded or '(none)', '; '.join(failures)))
 
-        result = {
-            'job_name': job_name,
+        return {
+            'job_name': jobs[data['pvc_name']][0],
+            'job_names': ','.join(name for name, _ in jobs.values()),
+            'pvc_names': ','.join(jobs),
             'namespace': namespace,
-            'status': job_status,
+            'status': 'Succeeded',
             'correlation_id': data['correlation_id'],
         }
-        LOG.info('[PackageDeploy] ===== apply end ===== result=%s', result)
-        return result
 
     def _get_job_pod_logs(self, k8s_client, namespace, job_name, tail_lines=100):
         """收集 Job 关联 Pod 的日志，用于错误诊断"""

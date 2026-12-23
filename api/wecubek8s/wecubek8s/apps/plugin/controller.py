@@ -1004,9 +1004,7 @@ class SharedPVC(controller.Plugin):
 
 
 class PackageDeploy(controller.Plugin):
-    """
-    包部署接口：通过 K8s Job + init-container 镜像，将远程 tar.gz 包下载并解压到共享 PVC 的指定目录。
-    """
+    """规则包下载到指定 PVC，或 StatefulSet 同一模板下各副本的 PVC。"""
     allow_methods = ('POST',)
     name = 'k8s.plugin.package_deploy'
 
@@ -1026,9 +1024,9 @@ class PackageDeploy(controller.Plugin):
             clean_item = crud.ColumnValidator.get_clean_data(rules.package_deploy_rules, item, 'check')
             self.set_item_default(clean_item)
             LOG.info('[PackageDeploy] validate_item_apply finished - correlation_id=%s, namespace=%s, pvc_name=%s, '
-                     'package_url=%s, target_path=%s',
+                     'target_path=%s',
                      clean_item.get('correlation_id'), clean_item.get('namespace'), clean_item.get('pvc_name'),
-                     clean_item.get('package_url'), clean_item.get('target_path'))
+                     clean_item.get('target_path'))
             return clean_item
         except Exception as e:
             LOG.error('[PackageDeploy] validate_item_apply failed - item_index=%s, correlation_id=%s, error=%s',

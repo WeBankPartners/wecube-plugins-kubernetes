@@ -412,13 +412,15 @@
                     <parameter datatype="string" mappingType="constant" required="Y" description="associated ci data id, also used as unique job identifier">correlation_id</parameter>
                     <parameter datatype="string" mappingType="constant" required="N" description="namespace(default: default)">namespace</parameter>
                     <parameter datatype="string" mappingType="constant" required="Y" description="download url of the tar.gz package">package_url</parameter>
-                    <parameter datatype="string" mappingType="constant" required="Y" description="target shared pvc name (must exist in advance, accessMode ReadWriteMany recommended)">pvc_name</parameter>
-                    <parameter datatype="string" mappingType="constant" required="N" description="target sub-directory inside the pvc to extract into (default: /)">target_path</parameter>
+                    <parameter datatype="string" mappingType="constant" required="Y" description="existing PVC name; for a StatefulSet claim template, pass any current replica's PVC to deploy to all its replicas">pvc_name</parameter>
+                    <parameter datatype="string" mappingType="constant" required="N" description="target sub-directory inside each PVC (default: /)">target_path</parameter>
                 </inputParameters>
                 <outputParameters>
                     <parameter datatype="string">errorCode</parameter>
                     <parameter datatype="string">errorMessage</parameter>
                     <parameter datatype="string">job_name</parameter>
+                    <parameter datatype="string" description="comma-separated Job names in the same order as pvc_names">job_names</parameter>
+                    <parameter datatype="string" description="comma-separated PVC names that received the package">pvc_names</parameter>
                     <parameter datatype="string">namespace</parameter>
                     <parameter datatype="string">status</parameter>
                     <parameter datatype="string">correlation_id</parameter>
