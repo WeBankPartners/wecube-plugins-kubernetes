@@ -272,8 +272,11 @@ def configure(k8s_client, template, data, enabled, existing, cluster_info):
         'volumeMounts': [shared, {'name': CACHE_VOLUME_NAME, 'mountPath': CACHE_PATH}],
     }
     env = _referenced_env(app, shared.get('subPathExpr'))
-    if env:
-        sidecar['env'] = env
+    env.append({'name': '__FILE_LOG_PATH__', 'value': posixpath.join(path, '*.log')})
+    elk_address = (getattr(CONF, 'elk_address', '') or '').strip()
+    if elk_address:
+        env.append({'name': 'ELK_ADDRESS', 'value': elk_address})
+    sidecar['env'] = env
     pull_secret = (getattr(CONF, 'log_sidecar_image_pull_secret', '') or '').strip()
     secrets = pod_spec.get('imagePullSecrets', [])
     if pull_secret and not any(item['name'] == pull_secret for item in secrets):

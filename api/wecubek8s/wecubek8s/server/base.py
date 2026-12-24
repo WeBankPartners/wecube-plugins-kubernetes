@@ -32,7 +32,7 @@ def decrypt_rsa(secret_key, encrypt_text):
                   'db_username', 'db_password', 'db_hostip', 'db_hostport', 'db_schema', 'platform_encrypt_seed',
                   'notify_pod_added', 'notify_pod_deleted', 'log_level', 'init_container_image', 'app_timezone',
                   'pod_ready_timeout', 's3_access_key', 's3_secret_key', 'enable_host_path',
-                  'log_sidecar_image', 'log_sidecar_image_pull_secret')
+                  'log_sidecar_image', 'log_sidecar_image_pull_secret', 'elk_address')
 def get_env_value(value, origin_value):
     prefix = 'ENV@'
     encrypt_prefix = 'RSA@'

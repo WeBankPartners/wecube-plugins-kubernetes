@@ -74,6 +74,7 @@ def apply(request, monkeypatch):
     monkeypatch.setattr(plugin_api.k8s_utils, 'get_token', lambda: None)
     monkeypatch.setattr(plugin_api.CONF, 'log_sidecar_image', EXPORTER_IMAGE, raising=False)
     monkeypatch.setattr(plugin_api.CONF, 'log_sidecar_image_pull_secret', '', raising=False)
+    monkeypatch.setattr(plugin_api.CONF, 'elk_address', '', raising=False)
     monkeypatch.setattr(plugin_api.CONF, 'enable_host_path', 'false', raising=False)
     monkeypatch.setattr(workload, '_delete_stuck_pods_blocking_rollout', lambda *args, **kwargs: None)
     monkeypatch.setattr(workload, '_ensure_port_services', lambda *args, **kwargs: [])
@@ -117,6 +118,8 @@ def test_sidecar_lifecycle_leaves_selector_and_package_unchanged(apply):
     assert exporter['ports'] == [{'name': 'log-metrics', 'containerPort': 9100, 'protocol': 'TCP'}]
     assert exporter['volumeMounts'][0] == {'name': sidecar.SHARED_VOLUME_NAME, 'mountPath': '/logs', 'readOnly': True}
     assert exporter['volumeMounts'][1] == {'name': sidecar.CACHE_VOLUME_NAME, 'mountPath': '/app/monitor/data'}
+    assert exporter['env'] == [{'name': '__FILE_LOG_PATH__', 'value': '/logs/*.log'}]
+    assert not any(item['name'] == 'ELK_ADDRESS' for item in exporter['env'])
     assert {'name': sidecar.SHARED_VOLUME_NAME, 'emptyDir': {}} in enabled['spec']['volumes']
     assert len(enabled['spec']['volumes']) == 3
 
@@ -138,7 +141,8 @@ def test_reuses_writable_parent_mount_and_keeps_subpath_expression(apply, monkey
     assert app['volumeMounts'][0]['subPathExpr'] == '$(POD_NAME)'
     assert exporter['volumeMounts'][0] == {'name': 'app-logs', 'mountPath': '/data/logs', 'readOnly': True,
                                            'subPathExpr': '$(POD_NAME)/logs'}
-    assert [item['name'] for item in exporter['env']] == ['POD_NAME']
+    assert [item['name'] for item in exporter['env']] == ['POD_NAME', '__FILE_LOG_PATH__']
+    assert {'name': '__FILE_LOG_PATH__', 'value': '/data/logs/*.log'} in exporter['env']
     assert not any('hostPath' in item for item in pod['spec']['volumes'])
 
 
@@ -163,6 +167,7 @@ def test_uses_default_sidecar_path_without_creating_hostpath(apply, monkeypatch)
     assert app_mount in app['volumeMounts']
     assert exporter['volumeMounts'][0] == dict(app_mount, readOnly=True)
     assert {'name': '__FILE_LOG_PATH__', 'value': path + '/*.log'} in app['env']
+    assert {'name': '__FILE_LOG_PATH__', 'value': path + '/*.log'} in exporter['env']
     assert {'name': sidecar.SHARED_VOLUME_NAME, 'emptyDir': {}} in pod['spec']['volumes']
     assert not any('hostPath' in volume for volume in pod['spec']['volumes'])
     disabled = apply_with(enable_log_sidecar=False)
@@ -180,6 +185,7 @@ def test_sidecar_mounts_explicit_log_path(apply, monkeypatch, deployment_path):
     assert app_mount in app['volumeMounts']
     assert exporter['volumeMounts'][0] == dict(app_mount, readOnly=True)
     assert {'name': '__FILE_LOG_PATH__', 'value': '/custom/logs/*.log'} in app['env']
+    assert {'name': '__FILE_LOG_PATH__', 'value': '/custom/logs/*.log'} in exporter['env']
     assert not any('hostPath' in volume for volume in pod['spec']['volumes'])
     assert pod == apply_with(enable_log_sidecar=True, deployment_path='/different/deployment')
 
@@ -313,3 +319,37 @@ def test_parse_enabled(value, expected):
 def test_parse_enabled_rejects_invalid_values():
     with pytest.raises(plugin_api.exceptions.ValidationError, match='expected true or false'):
         sidecar.parse_enabled('yes')
+
+
+@pytest.mark.parametrize('elk_address', ['', '   '])
+def test_empty_elk_address_keeps_sidecar_without_elk_env(apply, monkeypatch, elk_address):
+    apply_with, _, _ = apply
+    monkeypatch.setattr(plugin_api.CONF, 'elk_address', elk_address)
+    pod = apply_with(enable_log_sidecar=True, log_path='/custom/logs')
+    app, exporter = pod['spec']['containers']
+    assert exporter['name'] == sidecar.CONTAINER_NAME
+    assert exporter['ports'] == [{'name': 'log-metrics', 'containerPort': 9100, 'protocol': 'TCP'}]
+    assert {'name': '__FILE_LOG_PATH__', 'value': '/custom/logs/*.log'} in app['env']
+    assert {'name': '__FILE_LOG_PATH__', 'value': '/custom/logs/*.log'} in exporter['env']
+    assert not any(item['name'] == 'ELK_ADDRESS' for item in exporter['env'])
+    assert not any(item['name'] == 'ELK_ADDRESS' for item in app['env'])
+
+
+def test_injects_elk_address_and_log_path_into_sidecar(apply, monkeypatch):
+    apply_with, _, _ = apply
+    monkeypatch.setattr(plugin_api.CONF, 'elk_address', ' http://elk.example.test:9200 ')
+    first = apply_with(enable_log_sidecar=True, log_path='/custom/logs')
+    app, exporter = first['spec']['containers']
+    assert {'name': '__FILE_LOG_PATH__', 'value': '/custom/logs/*.log'} in exporter['env']
+    assert {'name': 'ELK_ADDRESS', 'value': 'http://elk.example.test:9200'} in exporter['env']
+    assert not any(item['name'] == 'ELK_ADDRESS' for item in app['env'])
+    assert first == apply_with(enable_log_sidecar=True, log_path='/custom/logs')
+
+    monkeypatch.setattr(plugin_api.CONF, 'elk_address', 'http://elk-new.example.test:9200')
+    updated = apply_with(enable_log_sidecar=True)
+    assert {'name': 'ELK_ADDRESS', 'value': 'http://elk-new.example.test:9200'} in updated['spec']['containers'][1]['env']
+    assert {'name': '__FILE_LOG_PATH__', 'value': '/custom/logs/*.log'} in updated['spec']['containers'][1]['env']
+
+    disabled = apply_with(enable_log_sidecar=False)
+    assert [item['name'] for item in disabled['spec']['containers']] == ['sample-app']
+    assert not any(item['name'] == 'ELK_ADDRESS' for item in disabled['spec']['containers'][0]['env'])
