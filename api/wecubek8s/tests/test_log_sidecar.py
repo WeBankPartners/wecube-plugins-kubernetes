@@ -343,21 +343,26 @@ def test_empty_elk_address_keeps_sidecar_without_elk_env(apply, monkeypatch, elk
 def test_injects_elk_address_and_log_path_into_sidecar(apply, monkeypatch):
     apply_with, _, _ = apply
     monkeypatch.setattr(plugin_api.CONF, 'elk_address', ' http://elk.example.test:9200 ')
-    first = apply_with(enable_log_sidecar=True, log_path='/custom/logs')
+    initial = apply_with(log_path='   ')
+    assert [item['name'] for item in initial['spec']['containers']] == ['sample-app']
+
+    first = apply_with(log_path='/custom/logs')
     app, exporter = first['spec']['containers']
     assert {'name': '__FILE_LOG_PATH__', 'value': '/custom/logs/*.log'} in exporter['env']
     assert {'name': 'ELK_ADDRESS', 'value': 'http://elk.example.test:9200'} in exporter['env']
     assert not any(item['name'] == 'ELK_ADDRESS' for item in app['env'])
-    assert first == apply_with(enable_log_sidecar=True, log_path='/custom/logs')
+    assert first == apply_with(enable_log_sidecar='', log_path='/custom/logs') == apply_with()
 
     monkeypatch.setattr(plugin_api.CONF, 'elk_address', 'http://elk-new.example.test:9200')
     updated = apply_with(enable_log_sidecar=True)
     assert {'name': 'ELK_ADDRESS', 'value': 'http://elk-new.example.test:9200'} in updated['spec']['containers'][1]['env']
     assert {'name': '__FILE_LOG_PATH__', 'value': '/custom/logs/*.log'} in updated['spec']['containers'][1]['env']
 
-    disabled = apply_with(enable_log_sidecar=False)
+    disabled = apply_with(enable_log_sidecar=False, log_path='/custom/logs')
     assert [item['name'] for item in disabled['spec']['containers']] == ['sample-app']
     assert not any(item['name'] == 'ELK_ADDRESS' for item in disabled['spec']['containers'][0]['env'])
+    assert disabled == apply_with()
+    assert updated == apply_with(log_path='/custom/logs')
 
 
 def test_injects_elk_ca_and_credentials_and_applies_credential_rotation(apply, monkeypatch):

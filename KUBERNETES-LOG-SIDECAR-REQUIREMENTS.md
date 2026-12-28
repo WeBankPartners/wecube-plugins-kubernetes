@@ -11,8 +11,8 @@ WeCube 通过 Kubernetes 插件部署 Deployment 和 StatefulSet。需要采集�
 | 项目 | 要求 |
 | --- | --- |
 | 生效接口 | `POST /kubernetes/v1/deployments/apply` 和 `POST /kubernetes/v1/statefulsets/apply` |
-| 开关 | 新增可选入参 `enable_log_sidecar`，默认 `false`。通过 WeCube 编排开启的部署，在后续每次 `apply` 时继续传 `true`。在两个接口的插件注册描述和请求校验中声明该字段。 |
-| 容器日志目录 | 启用时通过 `log_path` 指定容器内的绝对日志目录。省略时沿用 workload 已记录的目录，无记录时使用 `/logs`。应用和 exporter 使用同一个目录，`__FILE_LOG_PATH__` 使用该目录下的 `*.log`。 |
+| 开关 | 传入非空 `log_path` 时默认启用 sidecar。可显式传入 `enable_log_sidecar=true` 或 `false` 控制开关。两项都未填写时，已有 workload 沿用当前状态，新 workload 默认关闭。 |
+| 容器日志目录 | `log_path` 是容器内的绝对日志目录。启用时省略 `log_path`，沿用 workload 已记录的目录，无记录时使用 `/logs`。应用和 exporter 使用同一个目录，`__FILE_LOG_PATH__` 使用该目录下的 `*.log`。 |
 | 发现标签 | 在启用时向 `spec.template.metadata.labels` 写入 `wecube.io/log-monitor: enabled`。标签用于 Pod 发现，模板构建时保持原有 workload 和 Service selector。 |
 | 部署标识 | 向 `spec.template.metadata.annotations` 写入 `wecube.io/log-monitor-workload-id`，值来自现有 `correlation_id`，保留标识原值。编排用同一个值注册业务日志配置，Monitor 用集群、namespace 和该标识匹配。 |
 
@@ -64,8 +64,8 @@ ELK 账号和密码一起配置。更新账号或密码后，让插件加载新�
 
 | 场景 | 预期结果 |
 | --- | --- |
-| Deployment 和 StatefulSet 开启开关 | 新 Pod 包含 `log-exporter`、可用的日志和缓存挂载，以及准确的发现标签和部署标识。配置了 `packageUrl` 时，`package-downloader` 正常执行，应用按原启动流程运行。 |
+| Deployment 和 StatefulSet 填写 `log_path` 或显式开启 | 新 Pod 包含 `log-exporter`、可用的日志和缓存挂载，以及准确的发现标签和部署标识。配置了 `packageUrl` 时，`package-downloader` 正常执行，应用按原启动流程运行。 |
 | 复用日志卷 | 分别验证已有 `hostPath` 和 StatefulSet 已有日志 PVC。应用写入的文件可被 exporter 读取，exporter 的日志挂载为只读。存量 StatefulSet 可以通过原有更新路径提交。 |
 | 新建共享卷 | 无已有日志挂载时，新 Pod 中应用能写入 `log_path`、exporter 能读取该文件并写入缓存目录。关闭自动 `hostPath` 的集群也能部署。 |
-| 默认关闭、重复提交和关闭已启用的功能 | 未传开关的首次部署按现有应用模板生成。重复提交后 Pod 模板一致，容器、卷和 Secret 各出现一次。关闭后新 Pod 的应用日志路径仍可用。 |
+| 默认关闭、重复提交和关闭已启用的功能 | 未填写 `log_path` 和开关的首次部署按现有应用模板生成。重复提交后 Pod 模板一致，容器、卷和 Secret 各出现一次。显式关闭时，即使填写了 `log_path`，也仅保留应用的日志路径。 |
 | 网络与联调 | 从 Monitor 实际运行的网络访问测试 Pod 的 `PodIP:9100/metrics`。编排注册日志配置后，Monitor 能以部署标识匹配到 Pod。滚动替换后，新 Pod 带有相同部署标识和新的 Pod UID。 |

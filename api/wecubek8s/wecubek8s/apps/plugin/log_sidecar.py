@@ -41,6 +41,8 @@ def parse_enabled(value):
 def apply_state(data, existing):
     """Return None for the legacy template path, or the desired sidecar state."""
     requested = parse_enabled(data.get('enable_log_sidecar'))
+    if requested is None and (data.get('log_path') or '').strip():
+        requested = True
     if DISCOVERY_LABEL in utils.convert_tag(data.get('pod_tags')):
         raise exceptions.ValidationError(attribute='pod_tags', msg=_('reserved label: %s') % DISCOVERY_LABEL)
     for annotations in data.get('annotations') or []:
