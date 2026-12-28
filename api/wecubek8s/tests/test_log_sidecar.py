@@ -76,8 +76,10 @@ def apply(request, monkeypatch):
     monkeypatch.setattr(plugin_api.CONF, 'log_sidecar_image_pull_secret', '', raising=False)
     monkeypatch.setattr(plugin_api.CONF, 'elk_address', '', raising=False)
     monkeypatch.setattr(plugin_api.CONF, 'elk_ca_s3_uri', '', raising=False)
-    monkeypatch.setattr(plugin_api.CONF, 'elk_ca_sha256', '', raising=False)
-    monkeypatch.setattr(plugin_api.CONF, 'elk_secret_name', '', raising=False)
+    monkeypatch.setattr(plugin_api.CONF, 'elk_username', '', raising=False)
+    monkeypatch.setattr(plugin_api.CONF, 'elk_password', '', raising=False)
+    monkeypatch.setattr(plugin_api.CONF, 's3_access_key', '', raising=False)
+    monkeypatch.setattr(plugin_api.CONF, 's3_secret_key', '', raising=False)
     monkeypatch.setattr(plugin_api.CONF, 'enable_host_path', 'false', raising=False)
     monkeypatch.setattr(workload, '_delete_stuck_pods_blocking_rollout', lambda *args, **kwargs: None)
     monkeypatch.setattr(workload, '_ensure_port_services', lambda *args, **kwargs: [])
@@ -358,46 +360,49 @@ def test_injects_elk_address_and_log_path_into_sidecar(apply, monkeypatch):
     assert not any(item['name'] == 'ELK_ADDRESS' for item in disabled['spec']['containers'][0]['env'])
 
 
-def test_injects_elk_ca_and_secret_refs_and_applies_credential_rotation(apply, monkeypatch):
-    apply_with, client, _ = apply
+def test_injects_elk_ca_and_credentials_and_applies_credential_rotation(apply, monkeypatch):
+    apply_with, _, _ = apply
     monkeypatch.setattr(plugin_api.CONF, 'elk_address', 'https://elk.example.test:9200')
-    monkeypatch.setattr(plugin_api.CONF, 'elk_ca_s3_uri', 's3://certificates/elk-ca.pem')
-    monkeypatch.setattr(plugin_api.CONF, 'elk_ca_sha256', 'AB' * 32)
-    monkeypatch.setattr(plugin_api.CONF, 'elk_secret_name', 'elk-output')
-    credentials = SimpleNamespace(data={'ELK_USERNAME': 'dXNlcg==', 'ELK_PASSWORD': 'cGFzcw=='},
-                                  metadata=SimpleNamespace(resource_version='1'))
-    client.secrets['test', 'elk-output'] = credentials
+    monkeypatch.setattr(plugin_api.CONF, 'elk_ca_s3_uri', 'http://minio.example.test:9000/certificates/elk-ca.pem')
+    monkeypatch.setattr(plugin_api.CONF, 's3_access_key', 'test-s3-access-key')
+    monkeypatch.setattr(plugin_api.CONF, 's3_secret_key', 'test-s3-secret-key')
+    monkeypatch.setattr(plugin_api.CONF, 'elk_username', 'elk-writer')
+    monkeypatch.setattr(plugin_api.CONF, 'elk_password', ' pass$(ELK_ADDRESS) ')
 
     pod = apply_with(enable_log_sidecar=True)
     app, exporter = pod['spec']['containers']
     assert exporter['env'] == [
         {'name': '__FILE_LOG_PATH__', 'value': '/logs/*.log'},
         {'name': 'ELK_ADDRESS', 'value': 'https://elk.example.test:9200'},
-        {'name': 'ELK_CA_S3_URI', 'value': 's3://certificates/elk-ca.pem'},
-        {'name': 'ELK_CA_SHA256', 'value': 'ab' * 32},
-        {'name': 'ELK_USERNAME', 'valueFrom': {'secretKeyRef': {'name': 'elk-output', 'key': 'ELK_USERNAME'}}},
-        {'name': 'ELK_PASSWORD', 'valueFrom': {'secretKeyRef': {'name': 'elk-output', 'key': 'ELK_PASSWORD'}}},
+        {'name': 'ELK_CA_S3_URI', 'value': 'http://minio.example.test:9000/certificates/elk-ca.pem'},
+        {'name': 'AWS_ACCESS_KEY_ID', 'value': 'test-s3-access-key'},
+        {'name': 'AWS_SECRET_ACCESS_KEY', 'value': 'test-s3-secret-key'},
+        {'name': 'ELK_USERNAME', 'value': 'elk-writer'},
+        {'name': 'ELK_PASSWORD', 'value': ' pass$$(ELK_ADDRESS) '},
     ]
-    assert not any(item['name'].startswith('ELK_') for item in app['env'])
-    assert pod['metadata']['annotations'][sidecar.ELK_SECRET_VERSION_ANNOTATION] == '1'
+    assert not any(item['name'].startswith(('ELK_', 'AWS_')) for item in app['env'])
+    assert {'name': 'PACKAGE_USERNAME', 'value': 'test-s3-access-key'} in pod['spec']['initContainers'][0]['env']
+    assert {'name': 'PACKAGE_PASSWORD', 'value': 'test-s3-secret-key'} in pod['spec']['initContainers'][0]['env']
     assert pod == apply_with()
 
-    credentials.metadata.resource_version = '2'
+    monkeypatch.setattr(plugin_api.CONF, 'elk_password', 'new-password')
     rotated = apply_with()
-    assert rotated['spec']['containers'][1]['env'] == exporter['env']
-    assert rotated['metadata']['annotations'][sidecar.ELK_SECRET_VERSION_ANNOTATION] == '2'
+    assert rotated['spec']['containers'][1]['env'] == [
+        *exporter['env'][:-1], {'name': 'ELK_PASSWORD', 'value': 'new-password'},
+    ]
 
-    client.secrets.clear()
     disabled = apply_with(enable_log_sidecar=False)
     assert disabled['spec']['containers'] == [app]
-    assert sidecar.ELK_SECRET_VERSION_ANNOTATION not in disabled['metadata']['annotations']
 
 
 @pytest.mark.parametrize('settings, expected_error', [
-    ({'elk_address': 'http://elk.example.test', 'elk_secret_name': 'elk-output'}, 'valid https URL'),
-    ({'elk_ca_s3_uri': 's3://certificates/elk-ca.pem'}, '64 hexadecimal digits'),
-    ({'elk_ca_sha256': 'ab' * 32}, 'valid s3 or https URL'),
-    ({'elk_secret_name': 'elk-output'}, 'Secret test/elk-output must contain'),
+    ({'elk_address': 'http://elk.example.test', 'elk_username': 'elk-writer', 'elk_password': 'test-password'},
+     'valid https URL'),
+    ({'elk_ca_s3_uri': 'http://minio.example.test/bucket'}, 'expected http://endpoint/bucket/key'),
+    ({'elk_ca_s3_uri': 's3://certificates/elk-ca.pem', 's3_access_key': 'test-access-key'},
+     'configure both S3_ACCESS_KEY and S3_SECRET_KEY'),
+    ({'elk_username': 'elk-writer'}, 'configure both the ELK username and password'),
+    ({'elk_password': 'test-password'}, 'configure both the ELK username and password'),
 ])
 def test_rejects_invalid_elk_configuration_before_workload_write(apply, monkeypatch, settings, expected_error):
     apply_with, client, _ = apply
@@ -406,16 +411,5 @@ def test_rejects_invalid_elk_configuration_before_workload_write(apply, monkeypa
         monkeypatch.setattr(plugin_api.CONF, name, value)
 
     with pytest.raises(plugin_api.exceptions.ValidationError, match=expected_error):
-        apply_with(enable_log_sidecar=True)
-    assert client.workload is None
-
-
-def test_rejects_elk_secret_missing_password(apply, monkeypatch):
-    apply_with, client, _ = apply
-    monkeypatch.setattr(plugin_api.CONF, 'elk_address', 'https://elk.example.test:9200')
-    monkeypatch.setattr(plugin_api.CONF, 'elk_secret_name', 'elk-output')
-    client.secrets['test', 'elk-output'] = SimpleNamespace(data={'ELK_USERNAME': 'dXNlcg=='})
-
-    with pytest.raises(plugin_api.exceptions.ValidationError, match='nonempty ELK_USERNAME and ELK_PASSWORD'):
         apply_with(enable_log_sidecar=True)
     assert client.workload is None

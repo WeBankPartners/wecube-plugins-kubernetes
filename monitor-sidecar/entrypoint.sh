@@ -35,27 +35,49 @@ parse_elk_address() {
   (( 10#$elk_port >= 1 && 10#$elk_port <= 65535 )) || fail 'ELK_ADDRESS port is out of range'
 }
 
+download_s3_ca() {
+  local uri=$1 endpoint=$2
+  local -a endpoint_option=()
+  if [[ -n $endpoint ]]; then
+    endpoint_option=(--endpoint-url "$endpoint")
+  fi
+  AWS_IGNORE_CONFIGURED_ENDPOINT_URLS=true AWS_MAX_ATTEMPTS=3 \
+    AWS_DEFAULT_REGION="${AWS_DEFAULT_REGION:-us-east-1}" \
+    aws s3 cp "${endpoint_option[@]}" "$uri" "$ca_file" --only-show-errors \
+    --no-progress --cli-connect-timeout 5 --cli-read-timeout 15 >/dev/null 2>&1 \
+    || fail 'S3 CA download failed'
+}
+
 download_ca() {
-  local uri=${ELK_CA_S3_URI:-} expected=${ELK_CA_SHA256:-} hash
+  local uri=${ELK_CA_S3_URI:-} expected=${ELK_CA_SHA256:-} hash endpoint
   if [[ -z $uri && -z $expected ]]; then
     return
   fi
-  [[ -n $uri && $expected =~ ^[[:xdigit:]]{64}$ ]] \
-    || fail 'configure ELK_CA_S3_URI together with a 64-digit ELK_CA_SHA256'
+  if [[ -r /etc/monitor-sidecar-elk-ca.sha256 ]]; then
+    read -r expected < /etc/monitor-sidecar-elk-ca.sha256
+  fi
+  [[ $expected =~ ^[[:xdigit:]]{64}$ ]] || fail 'CA downloads require a trusted SHA-256'
 
   ca_file=$runtime_dir/elk-ca.pem
   case "$uri" in
     s3://*)
-      AWS_MAX_ATTEMPTS=3 aws s3 cp "$uri" "$ca_file" --only-show-errors \
-        --no-progress --cli-connect-timeout 5 --cli-read-timeout 15 >/dev/null 2>&1 \
-        || fail 'S3 CA download failed'
+      endpoint=${AWS_ENDPOINT_URL_S3:-${AWS_ENDPOINT_URL:-}}
+      case "$endpoint" in
+        http://*|https://*|'') ;;
+        *) fail 'S3 endpoint must use HTTP or HTTPS' ;;
+      esac
+      download_s3_ca "$uri" "$endpoint"
+      ;;
+    http://*)
+      [[ $uri =~ ^(http://[^/]+)/([^/]+)/([^?#]+)$ ]] || fail 'expected http://endpoint/bucket/key'
+      download_s3_ca "s3://${BASH_REMATCH[2]}/${BASH_REMATCH[3]}" "${BASH_REMATCH[1]}"
       ;;
     https://*)
       curl --proto '=https' --proto-redir '=https' --fail --silent --location \
         --connect-timeout 5 --max-time 25 --retry 2 --retry-max-time 55 \
         --output "$ca_file" -- "$uri" || fail 'HTTPS CA download failed'
       ;;
-    *) fail 'ELK_CA_S3_URI must use s3:// or https://' ;;
+    *) fail 'ELK_CA_S3_URI must use s3://, http:// or https://' ;;
   esac
 
   hash=$(sha256sum < "$ca_file")

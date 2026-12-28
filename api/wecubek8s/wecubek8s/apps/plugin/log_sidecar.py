@@ -17,8 +17,6 @@ DISCOVERY_LABEL = 'wecube.io/log-monitor'
 WORKLOAD_ID_ANNOTATION = 'wecube.io/log-monitor-workload-id'
 # Workload metadata records which log path to keep when apply replaces the Pod template.
 LOG_PATH_ANNOTATION = 'wecube.io/log-monitor-log-path'
-ELK_SECRET_VERSION_ANNOTATION = 'wecube.io/log-monitor-elk-secret-version'
-ELK_SECRET_KEYS = ('ELK_USERNAME', 'ELK_PASSWORD')
 CONTAINER_NAME = 'log-exporter'
 PORT_NAME = 'log-metrics'
 PORT = 9100
@@ -45,9 +43,8 @@ def apply_state(data, existing):
     requested = parse_enabled(data.get('enable_log_sidecar'))
     if DISCOVERY_LABEL in utils.convert_tag(data.get('pod_tags')):
         raise exceptions.ValidationError(attribute='pod_tags', msg=_('reserved label: %s') % DISCOVERY_LABEL)
-    reserved_annotations = {WORKLOAD_ID_ANNOTATION, LOG_PATH_ANNOTATION, ELK_SECRET_VERSION_ANNOTATION}
     for annotations in data.get('annotations') or []:
-        if isinstance(annotations, dict) and annotations.keys() & reserved_annotations:
+        if isinstance(annotations, dict) and annotations.keys() & {WORKLOAD_ID_ANNOTATION, LOG_PATH_ANNOTATION}:
             raise exceptions.ValidationError(attribute='annotations', msg=_('reserved log monitor annotation'))
 
     if existing is None or LOG_PATH_ANNOTATION not in (existing.metadata.annotations or {}):
@@ -213,44 +210,45 @@ def _elk_url(value, attribute, schemes):
                                      })
 
 
-def _configure_elk(k8s_client, namespace, pod, env):
+def _configure_elk(env):
     address = (getattr(CONF, 'elk_address', '') or '').strip()
     ca_uri = (getattr(CONF, 'elk_ca_s3_uri', '') or '').strip()
-    ca_sha256 = (getattr(CONF, 'elk_ca_sha256', '') or '').strip()
-    secret_name = (getattr(CONF, 'elk_secret_name', '') or '').strip()
+    username = getattr(CONF, 'elk_username', '') or ''
+    password = getattr(CONF, 'elk_password', '') or ''
     elk_env = []
     if address:
         elk_env.append({'name': 'ELK_ADDRESS', 'value': address})
 
-    if ca_uri or ca_sha256 or secret_name:
+    if ca_uri or username or password:
         _elk_url(address, 'KUBERNETES_ELK_ADDRESS', ('https',))
-    if ca_uri or ca_sha256:
-        ca_url = _elk_url(ca_uri, 'KUBERNETES_ELK_CA_S3_URI', ('s3', 'https'))
+    if ca_uri:
+        attribute = 'KUBERNETES_ELK_CA_S3_URI'
+        ca_url = _elk_url(ca_uri, attribute, ('s3', 'http', 'https'))
         if not ca_url.path.lstrip('/') or ca_url.fragment:
-            raise exceptions.ValidationError(attribute='KUBERNETES_ELK_CA_S3_URI', msg=_('expected an object path'))
-        if not re.fullmatch(r'[0-9a-fA-F]{64}', ca_sha256):
-            raise exceptions.ValidationError(attribute='KUBERNETES_ELK_CA_SHA256',
-                                             msg=_('expected 64 hexadecimal digits'))
-        elk_env.extend([{'name': 'ELK_CA_S3_URI', 'value': ca_uri.replace('$', '$$')},
-                        {'name': 'ELK_CA_SHA256', 'value': ca_sha256.lower()}])
+            raise exceptions.ValidationError(attribute=attribute, msg=_('expected an object path'))
+        if ca_url.scheme == 'http' and (ca_url.query or not re.fullmatch(r'/[^/]+/.+', ca_url.path)):
+            raise exceptions.ValidationError(attribute=attribute, msg=_('expected http://endpoint/bucket/key'))
+        elk_env.append({'name': 'ELK_CA_S3_URI', 'value': ca_uri.replace('$', '$$')})
+        if ca_url.scheme in ('s3', 'http'):
+            access_key = getattr(CONF, 's3_access_key', '') or ''
+            secret_key = getattr(CONF, 's3_secret_key', '') or ''
+            if bool(access_key) != bool(secret_key):
+                raise exceptions.ValidationError(attribute=attribute,
+                                                 msg=_('configure both S3_ACCESS_KEY and S3_SECRET_KEY'))
+            if access_key:
+                elk_env.extend([{'name': 'AWS_ACCESS_KEY_ID', 'value': access_key.replace('$', '$$')},
+                                {'name': 'AWS_SECRET_ACCESS_KEY', 'value': secret_key.replace('$', '$$')}])
 
-    if secret_name:
-        elk_env.extend({'name': key, 'valueFrom': {'secretKeyRef': {'name': secret_name, 'key': key}}}
-                       for key in ELK_SECRET_KEYS)
+    if username or password:
+        if not username.strip() or not password:
+            missing = 'KUBERNETES_ELK_USERNAME' if not username.strip() else 'KUBERNETES_ELK_PASSWORD'
+            raise exceptions.ValidationError(attribute=missing, msg=_('configure both the ELK username and password'))
+        # Keep literal dollar signs when the kubelet expands environment variables.
+        elk_env.extend([{'name': 'ELK_USERNAME', 'value': username.replace('$', '$$')},
+                        {'name': 'ELK_PASSWORD', 'value': password.replace('$', '$$')}])
 
     if {entry['name'] for entry in env} & {entry['name'] for entry in elk_env}:
         raise exceptions.ValidationError(attribute='volumes', msg=_('log subPathExpr uses a reserved ELK variable'))
-    if secret_name:
-        secret = k8s_client.get_secret(secret_name, namespace)
-        secret_data = (secret.data or {}) if secret else {}
-        if not all(secret_data.get(key) for key in ELK_SECRET_KEYS):
-            raise exceptions.ValidationError(
-                attribute='KUBERNETES_ELK_SECRET_NAME',
-                msg=_('Secret %(namespace)s/%(name)s must contain nonempty ELK_USERNAME and ELK_PASSWORD') % {
-                    'namespace': namespace, 'name': secret_name,
-                })
-        # Secret-backed environment variables are refreshed when the Pod is replaced.
-        pod['metadata']['annotations'][ELK_SECRET_VERSION_ANNOTATION] = secret.metadata.resource_version
     env.extend(elk_env)
 
 
@@ -344,7 +342,7 @@ def configure(k8s_client, template, data, enabled, existing, cluster_info):
                     'name': pull_secret, 'namespace': namespace,
                 })
         pod_spec['imagePullSecrets'] = [*secrets, {'name': pull_secret}]
-    _configure_elk(k8s_client, data['namespace'], pod, env)
+    _configure_elk(env)
     sidecar['env'] = env
     containers.append(sidecar)
     pod['metadata']['labels'] = {**pod['metadata']['labels'], DISCOVERY_LABEL: 'enabled'}
