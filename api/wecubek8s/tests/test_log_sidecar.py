@@ -76,6 +76,7 @@ def apply(request, monkeypatch):
     monkeypatch.setattr(plugin_api.CONF, 'log_sidecar_image_pull_secret', '', raising=False)
     monkeypatch.setattr(plugin_api.CONF, 'elk_address', '', raising=False)
     monkeypatch.setattr(plugin_api.CONF, 'elk_ca_s3_uri', '', raising=False)
+    monkeypatch.setattr(plugin_api.CONF, 'elk_ca_sha256', '', raising=False)
     monkeypatch.setattr(plugin_api.CONF, 'elk_username', '', raising=False)
     monkeypatch.setattr(plugin_api.CONF, 'elk_password', '', raising=False)
     monkeypatch.setattr(plugin_api.CONF, 's3_access_key', '', raising=False)
@@ -369,6 +370,7 @@ def test_injects_elk_ca_and_credentials_and_applies_credential_rotation(apply, m
     apply_with, _, _ = apply
     monkeypatch.setattr(plugin_api.CONF, 'elk_address', 'https://elk.example.test:9200')
     monkeypatch.setattr(plugin_api.CONF, 'elk_ca_s3_uri', 'http://minio.example.test:9000/certificates/elk-ca.pem')
+    monkeypatch.setattr(plugin_api.CONF, 'elk_ca_sha256', ' AB' + 'CD' * 31 + ' ')
     monkeypatch.setattr(plugin_api.CONF, 's3_access_key', 'test-s3-access-key')
     monkeypatch.setattr(plugin_api.CONF, 's3_secret_key', 'test-s3-secret-key')
     monkeypatch.setattr(plugin_api.CONF, 'elk_username', 'elk-writer')
@@ -380,6 +382,7 @@ def test_injects_elk_ca_and_credentials_and_applies_credential_rotation(apply, m
         {'name': '__FILE_LOG_PATH__', 'value': '/logs/*.log'},
         {'name': 'ELK_ADDRESS', 'value': 'https://elk.example.test:9200'},
         {'name': 'ELK_CA_S3_URI', 'value': 'http://minio.example.test:9000/certificates/elk-ca.pem'},
+        {'name': 'ELK_CA_SHA256', 'value': 'ab' + 'cd' * 31},
         {'name': 'AWS_ACCESS_KEY_ID', 'value': 'test-s3-access-key'},
         {'name': 'AWS_SECRET_ACCESS_KEY', 'value': 'test-s3-secret-key'},
         {'name': 'ELK_USERNAME', 'value': 'elk-writer'},
@@ -404,6 +407,8 @@ def test_injects_elk_ca_and_credentials_and_applies_credential_rotation(apply, m
     ({'elk_address': 'http://elk.example.test', 'elk_username': 'elk-writer', 'elk_password': 'test-password'},
      'valid https URL'),
     ({'elk_ca_s3_uri': 'http://minio.example.test/bucket'}, 'expected http://endpoint/bucket/key'),
+    ({'elk_ca_sha256': 'ab' * 32}, 'configure the CA object URI'),
+    ({'elk_ca_s3_uri': 's3://certificates/elk-ca.pem', 'elk_ca_sha256': 'not-a-sha256'}, '64 hexadecimal digits'),
     ({'elk_ca_s3_uri': 's3://certificates/elk-ca.pem', 's3_access_key': 'test-access-key'},
      'configure both S3_ACCESS_KEY and S3_SECRET_KEY'),
     ({'elk_username': 'elk-writer'}, 'configure both the ELK username and password'),

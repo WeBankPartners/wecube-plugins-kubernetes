@@ -53,7 +53,7 @@ download_ca() {
   if [[ -z $uri && -z $expected ]]; then
     return
   fi
-  if [[ -r /etc/monitor-sidecar-elk-ca.sha256 ]]; then
+  if [[ -z $expected && -r /etc/monitor-sidecar-elk-ca.sha256 ]]; then
     read -r expected < /etc/monitor-sidecar-elk-ca.sha256
   fi
   [[ $expected =~ ^[[:xdigit:]]{64}$ ]] || fail 'CA downloads require a trusted SHA-256'

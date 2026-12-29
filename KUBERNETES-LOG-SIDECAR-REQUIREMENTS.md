@@ -45,12 +45,13 @@ WeCube 通过 Kubernetes 插件部署 Deployment 和 StatefulSet。需要采集�
 | --- | --- |
 | `KUBERNETES_ELK_ADDRESS` | 注入 `ELK_ADDRESS`。配置自定义 CA 或上报凭据时使用 HTTPS 地址。 |
 | `KUBERNETES_ELK_CA_S3_URI` | 注入 `ELK_CA_S3_URI`，支持 `s3://bucket/key`、`http://endpoint/bucket/key` 的 MinIO 对象地址和 HTTPS 对象地址。 |
+| `KUBERNETES_ELK_CA_SHA256` | 注入 `ELK_CA_SHA256`。填可信 CA PEM 文件的 SHA-256，共 64 位十六进制字符。填写校验值时需要同时配置 CA 对象地址。 |
 | `KUBERNETES_ELK_USERNAME` | 填写 Elasticsearch 写入账号，注入 `ELK_USERNAME`。 |
 | `KUBERNETES_ELK_PASSWORD` | 填写 Elasticsearch 写入密码，注入 `ELK_PASSWORD`。 |
 
-`monitor-sidecar/Dockerfile` 从 `monitor-exporter-sidecar:v1.1.0` 构建镜像。构建时通过 `ELK_CA_TRUSTED_SHA256` 写入可信 CA 文件的 SHA-256，CA 轮换时用新可信文件重建镜像。Sandbox UAT 配置镜像 `10.200.16.10:8443/wecube/monitor-exporter-sidecar:v1.2.1`，CA 地址填写 `http://10.200.0.11:9000/wecube-agent/elk/sandbox-uat/es-c1on60wa-ca.pem`。
+`monitor-sidecar/Dockerfile` 从 `monitor-exporter-sidecar:v1.1.0` 构建镜像。新版 sidecar 优先使用系统参数注入的校验值，留空时使用镜像内通过 `ELK_CA_TRUSTED_SHA256` 提供的校验值。Sandbox UAT 的 CA 地址是 `http://10.200.0.11:9000/wecube-agent/elk/sandbox-uat/es-c1on60wa-ca.pem`。已发布的 `v1.2.1` 镜像优先使用内置校验值。要通过系统参数按环境切换 CA，请使用基于当前代码重新构建的镜像。
 
-启动脚本先将 CA 下载到 sidecar 自己的 `/tmp` 目录，并使用镜像内的可信值校验文件。校验通过后将 CA 路径交给 Fluent Bit 的 `tls.ca_file`，同时开启 TLS 证书和主机名验证。下载或校验失败时，启动脚本退出。对于 `s3://` 和 HTTP MinIO 地址，插件复用 `package-downloader` 的 `S3_ACCESS_KEY` / `S3_SECRET_KEY`，以 AWS CLI 环境变量传给 sidecar。HTTP 地址会拆出端点、桶名和对象键，再通过 `aws s3 cp` 签名下载。`s3://` 的兼容端点也可通过 `AWS_ENDPOINT_URL_S3` 提供。HTTPS 对象地址须能从 Pod 读取。
+启动脚本先将 CA 下载到 sidecar 自己的 `/tmp` 目录，并用可信 SHA-256 校验文件。校验通过后将 CA 路径交给 Fluent Bit 的 `tls.ca_file`，同时开启 TLS 证书和主机名验证。缺少校验值、下载失败或校验失败时，启动脚本退出。对于 `s3://` 和 HTTP MinIO 地址，插件复用 `package-downloader` 的 `S3_ACCESS_KEY` / `S3_SECRET_KEY`，以 AWS CLI 环境变量传给 sidecar。HTTP 地址会拆出端点、桶名和对象键，再通过 `aws s3 cp` 签名下载。`s3://` 的兼容端点也可通过 `AWS_ENDPOINT_URL_S3` 提供。HTTPS 对象地址须能从 Pod 读取。
 
 ELK 账号和密码一起配置。更新账号或密码后，让插件加载新的系统参数，再对工作负载执行 `apply`。凭据作为环境变量值写入 Pod 模板。WeCube 使用 Docker 部署插件时会记录插件启动命令，插件支持通过现有的 `RSA@` 配置方式接收加密后的系统参数值。
 

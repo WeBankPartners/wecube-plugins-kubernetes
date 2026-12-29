@@ -215,12 +215,16 @@ def _elk_url(value, attribute, schemes):
 def _configure_elk(env):
     address = (getattr(CONF, 'elk_address', '') or '').strip()
     ca_uri = (getattr(CONF, 'elk_ca_s3_uri', '') or '').strip()
+    ca_sha256 = (getattr(CONF, 'elk_ca_sha256', '') or '').strip()
     username = getattr(CONF, 'elk_username', '') or ''
     password = getattr(CONF, 'elk_password', '') or ''
     elk_env = []
     if address:
         elk_env.append({'name': 'ELK_ADDRESS', 'value': address})
 
+    if ca_sha256 and not ca_uri:
+        raise exceptions.ValidationError(attribute='KUBERNETES_ELK_CA_S3_URI',
+                                         msg=_('configure the CA object URI together with its SHA-256'))
     if ca_uri or username or password:
         _elk_url(address, 'KUBERNETES_ELK_ADDRESS', ('https',))
     if ca_uri:
@@ -231,6 +235,11 @@ def _configure_elk(env):
         if ca_url.scheme == 'http' and (ca_url.query or not re.fullmatch(r'/[^/]+/.+', ca_url.path)):
             raise exceptions.ValidationError(attribute=attribute, msg=_('expected http://endpoint/bucket/key'))
         elk_env.append({'name': 'ELK_CA_S3_URI', 'value': ca_uri.replace('$', '$$')})
+        if ca_sha256:
+            if not re.fullmatch(r'[0-9a-fA-F]{64}', ca_sha256):
+                raise exceptions.ValidationError(attribute='KUBERNETES_ELK_CA_SHA256',
+                                                 msg=_('expected 64 hexadecimal digits'))
+            elk_env.append({'name': 'ELK_CA_SHA256', 'value': ca_sha256.lower()})
         if ca_url.scheme in ('s3', 'http'):
             access_key = getattr(CONF, 's3_access_key', '') or ''
             secret_key = getattr(CONF, 's3_secret_key', '') or ''
