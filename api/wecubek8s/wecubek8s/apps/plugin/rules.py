@@ -82,6 +82,8 @@ volume_item_rules = [
                          validate_on=['check:O'],
                          nullable=False,
                          converter=converter.BooleanConverter()),
+    crud.ColumnValidator(field='subPath', rule=validator.TypeValidator(str), validate_on=['check:O'], nullable=True),
+    crud.ColumnValidator(field='subPathExpr', rule=validator.TypeValidator(str), validate_on=['check:O'], nullable=True),
     crud.ColumnValidator(field='type',
                          rule=validator.InValidator(
                              ['configMap', 'hostPath', 'emptyDir', 'secret', 'nfs', 'persistentVolumeClaim']),
@@ -187,9 +189,10 @@ deployment_rules = [
                          validate_on=['check:O'],
                          nullable=True),
     crud.ColumnValidator(field='log_path',
-                         rule=validator.RegexValidator(r'^(/[a-zA-Z0-9_\-./]*)?$'),
+                         rule=validator.RegexValidator(r'^(/[a-zA-Z0-9_\-./]*|\s*)$'),
                          validate_on=['check:O'],
                          nullable=True),
+    crud.ColumnValidator(field='enable_log_sidecar', validate_on=['check:O'], nullable=True),
     crud.ColumnValidator(field='block_storage',
                          rule=validator.TypeValidator(list),
                          validate_on=['check:O'],
@@ -210,6 +213,14 @@ deployment_rules = [
                          nullable=True),
     crud.ColumnValidator(field='volumeClaimMounts',
                          rule=validator.TypeValidator(list),
+                         validate_on=['check:O'],
+                         nullable=True),
+    crud.ColumnValidator(field='wait_for_ready',
+                         rule=validator.LengthValidator(0, 16),
+                         validate_on=['check:O'],
+                         nullable=True),
+    crud.ColumnValidator(field='pod_ready_timeout',
+                         rule=validator.RegexValidator(r'^(\d+)?$'),
                          validate_on=['check:O'],
                          nullable=True),
     # 共享 PVC 的 Pod-level volumes 配置（由 parse_and_build_shared_pvc_volumes 生成）
@@ -562,7 +573,7 @@ shared_pvc_destroy_rules = [
                          nullable=True),
 ]
 
-# 包部署规则（通过 K8s Job + init-container 镜像，将远程 tar.gz 包下载并解压到共享 PVC 的指定目录）
+# 规则包下载到指定 PVC，或 StatefulSet 同一模板下各副本的 PVC。
 package_deploy_rules = [
     # 目标 K8s 集群名称
     crud.ColumnValidator(field='cluster',
@@ -584,12 +595,12 @@ package_deploy_rules = [
                          rule=validator.LengthValidator(1, 2048),
                          validate_on=['check:M'],
                          nullable=False),
-    # 目标共享 PVC 名称（需已提前创建，accessMode 建议 ReadWriteMany）
+    # 已有 PVC 的完整名称。传入任一 StatefulSet 副本的模板 PVC 可部署到整组。
     crud.ColumnValidator(field='pvc_name',
                          rule=validator.LengthValidator(1, 255),
                          validate_on=['check:M'],
                          nullable=False),
-    # 包解压后放入 PVC 的目标目录，默认 '/'
+    # PVC 内的目标目录，默认 '/'。
     crud.ColumnValidator(field='target_path',
                          rule=validator.LengthValidator(0, 1024),
                          validate_on=['check:O'],

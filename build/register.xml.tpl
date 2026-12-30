@@ -78,6 +78,21 @@
         <systemParameter name="KUBERNETES_APP_TIMEZONE" scopeType="plugins" defaultValue="Asia/Shanghai" />
         <systemParameter name="KUBERNETES_POD_READY_TIMEOUT" scopeType="plugins" defaultValue="480" />
         <systemParameter name="KUBERNETES_ENABLE_HOST_PATH" scopeType="plugins" defaultValue="true" />
+        <systemParameter name="KUBERNETES_LOG_SIDECAR_IMAGE" scopeType="plugins" defaultValue="" />
+        <systemParameter name="KUBERNETES_LOG_SIDECAR_IMAGE_PULL_SECRET" scopeType="plugins" defaultValue="" />
+        <systemParameter name="KUBERNETES_ELK_ADDRESS" scopeType="plugins" defaultValue="" />
+        <systemParameter name="KUBERNETES_ELK_CA_S3_URI" scopeType="plugins" defaultValue="" />
+        <systemParameter name="KUBERNETES_ELK_CA_SHA256" scopeType="plugins" defaultValue="" />
+        <systemParameter name="KUBERNETES_ELK_USERNAME" scopeType="plugins" defaultValue="" />
+        <systemParameter name="KUBERNETES_ELK_PASSWORD" scopeType="plugins" defaultValue="" />
+        <systemParameter name="KUBERNETES_CMDB_PVC_CI_NAME" scopeType="plugins" defaultValue="k8s_pvc" />
+        <systemParameter name="KUBERNETES_CMDB_POD_CI_NAME" scopeType="plugins" defaultValue="pod" />
+        <systemParameter name="KUBERNETES_CMDB_HOST_RESOURCE_CI_NAME" scopeType="plugins" defaultValue="host_resource_instance" />
+        <systemParameter name="KUBERNETES_CMDB_APP_INSTANCE_ATTR" scopeType="plugins" defaultValue="app_instance" />
+        <systemParameter name="KUBERNETES_CMDB_HOST_RESOURCE_ATTR" scopeType="plugins" defaultValue="host_resource" />
+        <systemParameter name="KUBERNETES_CMDB_SERVICE_CI_NAME" scopeType="plugins" defaultValue="k8s_service" />
+        <systemParameter name="KUBERNETES_CMDB_NAMESPACE_CI_NAME" scopeType="plugins" defaultValue="k8s_namespace" />
+        <systemParameter name="KUBERNETES_CMDB_WORKLOAD_CI_NAME" scopeType="plugins" defaultValue="k8s_workload" />
     </systemParameters>
 
     <!-- 5.权限设定 -->
@@ -86,7 +101,7 @@
 
     <!-- 6.运行资源 - 描述部署运行本插件包需要的基础资源(如主机、虚拟机、容器、数据库等) -->
     <resourceDependencies>
-        <docker imageName="{{IMAGENAME}}" containerName="{{CONTAINERNAME}}" portBindings="{{ALLOCATE_PORT}}:9001" volumeBindings="/etc/localtime:/etc/localtime,{{BASE_MOUNT_PATH}}/kubernetes/logs:/var/log/wecubek8s,{{BASE_MOUNT_PATH}}/certs:/certs" envVariables="GATEWAY_URL={{GATEWAY_URL}},JWT_SIGNING_KEY={{JWT_SIGNING_KEY}},SUB_SYSTEM_CODE={{SUB_SYSTEM_CODE}},SUB_SYSTEM_KEY={{SUB_SYSTEM_KEY}},KUBERNETES_DB_USERNAME={{DB_USER}},KUBERNETES_DB_PASSWORD={{DB_PWD}},KUBERNETES_DB_HOSTIP={{DB_HOST}},KUBERNETES_DB_HOSTPORT={{DB_PORT}},KUBERNETES_DB_SCHEMA={{DB_SCHEMA}},ENCRYPT_SEED={{ENCRYPT_SEED}},NOTIFY_POD_ADDED={{KUBERNETES_NOTIFY_POD_ADDED}},NOTIFY_POD_DELETED={{KUBERNETES_NOTIFY_POD_DELETED}},KUBERNETES_LOG_LEVEL={{KUBERNETES_LOG_LEVEL}},APP_TIMEZONE={{KUBERNETES_APP_TIMEZONE}},POD_READY_TIMEOUT={{KUBERNETES_POD_READY_TIMEOUT}},S3_ACCESS_KEY={{S3_ACCESS_KEY}},S3_SECRET_KEY={{S3_SECRET_KEY}},ENABLE_HOST_PATH={{KUBERNETES_ENABLE_HOST_PATH}}" />
+        <docker imageName="{{IMAGENAME}}" containerName="{{CONTAINERNAME}}" portBindings="{{ALLOCATE_PORT}}:9001" volumeBindings="/etc/localtime:/etc/localtime,{{BASE_MOUNT_PATH}}/kubernetes/logs:/var/log/wecubek8s,{{BASE_MOUNT_PATH}}/certs:/certs" envVariables="GATEWAY_URL={{GATEWAY_URL}},JWT_SIGNING_KEY={{JWT_SIGNING_KEY}},SUB_SYSTEM_CODE={{SUB_SYSTEM_CODE}},SUB_SYSTEM_KEY={{SUB_SYSTEM_KEY}},KUBERNETES_DB_USERNAME={{DB_USER}},KUBERNETES_DB_PASSWORD={{DB_PWD}},KUBERNETES_DB_HOSTIP={{DB_HOST}},KUBERNETES_DB_HOSTPORT={{DB_PORT}},KUBERNETES_DB_SCHEMA={{DB_SCHEMA}},ENCRYPT_SEED={{ENCRYPT_SEED}},NOTIFY_POD_ADDED={{KUBERNETES_NOTIFY_POD_ADDED}},NOTIFY_POD_DELETED={{KUBERNETES_NOTIFY_POD_DELETED}},KUBERNETES_LOG_LEVEL={{KUBERNETES_LOG_LEVEL}},APP_TIMEZONE={{KUBERNETES_APP_TIMEZONE}},POD_READY_TIMEOUT={{KUBERNETES_POD_READY_TIMEOUT}},S3_ACCESS_KEY={{S3_ACCESS_KEY}},S3_SECRET_KEY={{S3_SECRET_KEY}},ENABLE_HOST_PATH={{KUBERNETES_ENABLE_HOST_PATH}},KUBERNETES_LOG_SIDECAR_IMAGE={{KUBERNETES_LOG_SIDECAR_IMAGE}},KUBERNETES_LOG_SIDECAR_IMAGE_PULL_SECRET={{KUBERNETES_LOG_SIDECAR_IMAGE_PULL_SECRET}},KUBERNETES_ELK_ADDRESS={{KUBERNETES_ELK_ADDRESS}},KUBERNETES_ELK_CA_S3_URI={{KUBERNETES_ELK_CA_S3_URI}},KUBERNETES_ELK_CA_SHA256={{KUBERNETES_ELK_CA_SHA256}},KUBERNETES_ELK_USERNAME={{KUBERNETES_ELK_USERNAME}},KUBERNETES_ELK_PASSWORD={{KUBERNETES_ELK_PASSWORD}},KUBERNETES_CMDB_PVC_CI_NAME={{KUBERNETES_CMDB_PVC_CI_NAME}},KUBERNETES_CMDB_POD_CI_NAME={{KUBERNETES_CMDB_POD_CI_NAME}},KUBERNETES_CMDB_HOST_RESOURCE_CI_NAME={{KUBERNETES_CMDB_HOST_RESOURCE_CI_NAME}},KUBERNETES_CMDB_APP_INSTANCE_ATTR={{KUBERNETES_CMDB_APP_INSTANCE_ATTR}},KUBERNETES_CMDB_HOST_RESOURCE_ATTR={{KUBERNETES_CMDB_HOST_RESOURCE_ATTR}},KUBERNETES_CMDB_SERVICE_CI_NAME={{KUBERNETES_CMDB_SERVICE_CI_NAME}},KUBERNETES_CMDB_NAMESPACE_CI_NAME={{KUBERNETES_CMDB_NAMESPACE_CI_NAME}},KUBERNETES_CMDB_WORKLOAD_CI_NAME={{KUBERNETES_CMDB_WORKLOAD_CI_NAME}}" />
         <mysql schema="kubernetes" initFileName="init.sql" upgradeFileName="upgrade.sql" />
     </resourceDependencies>
 
@@ -163,9 +178,15 @@
                     <parameter datatype="string" mappingType="constant" required="N" description="package url(tar.gz)">packageUrl</parameter>
                     <parameter datatype="string" mappingType="constant" required="N" description="cmdb instance id">instanceId</parameter>
                     <parameter datatype="string" mappingType="constant" required="N" description="service port">port</parameter>
-                    <parameter datatype="string" mappingType="constant" required="N" description="instance deployment path for log mount">deployment_path</parameter>
+                    <parameter datatype="string" mappingType="constant" required="N" description="node deployment directory for the legacy automatic hostPath log mount">deployment_path</parameter>
                     <parameter datatype="string" mappingType="constant" required="N" description="process name for liveness probe">process_name</parameter>
                     <parameter datatype="string" mappingType="constant" required="N" description="process keyword for liveness probe">process_keyword</parameter>
+                    <parameter datatype="string" mappingType="constant" required="N" description="deploy script to run before container starts">image_deploy_script</parameter>
+                    <parameter datatype="string" mappingType="constant" required="N" description="absolute log directory inside the container. Setting it enables log monitoring by default">log_path</parameter>
+                    <parameter datatype="string" mappingType="constant" required="N" description="optional override for log monitoring (true/false). With neither parameter set, the existing state is preserved">enable_log_sidecar</parameter>
+                    <parameter datatype="object" mappingType="constant" required="N" multiple="Y" description="deployment metadata annotations in JSON format, e.g. [{&quot;key1&quot;:&quot;value1&quot;,&quot;key2&quot;:&quot;value2&quot;}]">annotations</parameter>
+                    <parameter datatype="string" mappingType="constant" required="N" description="wait until pods are ready before return, default true">wait_for_ready</parameter>
+                    <parameter datatype="string" mappingType="constant" required="N" description="pod ready timeout in seconds, default from system parameter">pod_ready_timeout</parameter>
                 </inputParameters>
                 <outputParameters>
                     <parameter datatype="string">errorCode</parameter>
@@ -175,6 +196,9 @@
                     <parameter datatype="string">correlation_id</parameter>
                     <parameter datatype="string">clusterIP</parameter>
                     <parameter datatype="string">port</parameter>
+                    <parameter datatype="string">services</parameter>
+                    <parameter datatype="string">pods</parameter>
+                    <parameter datatype="string">podName</parameter>
                 </outputParameters>
             </interface>
             <interface action="destroy" path="/kubernetes/v1/deployments/destroy" httpMethod="POST" isAsyncProcessing="N" type="EXECUTION">
@@ -249,11 +273,12 @@
                     <parameter datatype="string" mappingType="constant" required="N" description="volumes(comma separated paths or json)">volumes</parameter>
                     <parameter datatype="string" mappingType="constant" required="N" description="package url(tar.gz)">packageUrl</parameter>
                     <parameter datatype="string" mappingType="constant" required="N" description="cmdb instance id">instanceId</parameter>
-                    <parameter datatype="string" mappingType="constant" required="N" description="instance deployment path for log mount">deployment_path</parameter>
+                    <parameter datatype="string" mappingType="constant" required="N" description="node deployment directory for the legacy automatic hostPath log mount">deployment_path</parameter>
                     <parameter datatype="string" mappingType="constant" required="N" description="process name for liveness probe">process_name</parameter>
                     <parameter datatype="string" mappingType="constant" required="N" description="process keyword for liveness probe">process_keyword</parameter>
                     <parameter datatype="string" mappingType="constant" required="N" description="deploy script to run before container starts">image_deploy_script</parameter>
-                    <parameter datatype="string" mappingType="constant" required="N" description="logs path for container">log_path</parameter>
+                    <parameter datatype="string" mappingType="constant" required="N" description="absolute log directory inside the container. Setting it enables log monitoring by default">log_path</parameter>
+                    <parameter datatype="string" mappingType="constant" required="N" description="optional override for log monitoring (true/false). With neither parameter set, the existing state is preserved">enable_log_sidecar</parameter>
                     <parameter datatype="string" mappingType="constant" required="N" multiple="Y" description="block storage guid (mount_path is auto-fetched from CMDB)">block_storage</parameter>
                     <parameter datatype="string" mappingType="constant" required="N" multiple="Y" description="shared pvc guid list (references existing shared PVCs, all pods mount the same PVC)">shared_block_storage</parameter>
                     <parameter datatype="object" mappingType="constant" required="N" multiple="Y" description="statefulset metadata annotations in JSON format, e.g. [{&quot;key1&quot;:&quot;value1&quot;,&quot;key2&quot;:&quot;value2&quot;}]">annotations</parameter>
@@ -266,6 +291,8 @@
                     <parameter datatype="string">correlation_id</parameter>
                     <parameter datatype="string">clusterIP</parameter>
                     <parameter datatype="string">port</parameter>
+                    <parameter datatype="string">services</parameter>
+                    <parameter datatype="string">pods</parameter>
                     <parameter datatype="string">podName</parameter>
                 </outputParameters>
             </interface>
@@ -390,13 +417,15 @@
                     <parameter datatype="string" mappingType="constant" required="Y" description="associated ci data id, also used as unique job identifier">correlation_id</parameter>
                     <parameter datatype="string" mappingType="constant" required="N" description="namespace(default: default)">namespace</parameter>
                     <parameter datatype="string" mappingType="constant" required="Y" description="download url of the tar.gz package">package_url</parameter>
-                    <parameter datatype="string" mappingType="constant" required="Y" description="target shared pvc name (must exist in advance, accessMode ReadWriteMany recommended)">pvc_name</parameter>
-                    <parameter datatype="string" mappingType="constant" required="N" description="target sub-directory inside the pvc to extract into (default: /)">target_path</parameter>
+                    <parameter datatype="string" mappingType="constant" required="Y" description="existing PVC name; for a StatefulSet claim template, pass any current replica's PVC to deploy to all its replicas">pvc_name</parameter>
+                    <parameter datatype="string" mappingType="constant" required="N" description="target sub-directory inside each PVC (default: /)">target_path</parameter>
                 </inputParameters>
                 <outputParameters>
                     <parameter datatype="string">errorCode</parameter>
                     <parameter datatype="string">errorMessage</parameter>
                     <parameter datatype="string">job_name</parameter>
+                    <parameter datatype="string" description="comma-separated Job names in the same order as pvc_names">job_names</parameter>
+                    <parameter datatype="string" description="comma-separated PVC names that received the package">pvc_names</parameter>
                     <parameter datatype="string">namespace</parameter>
                     <parameter datatype="string">status</parameter>
                     <parameter datatype="string">correlation_id</parameter>

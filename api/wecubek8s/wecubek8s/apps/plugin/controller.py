@@ -10,8 +10,10 @@ from talos.core import config
 from talos.core.i18n import _
 
 from wecubek8s.common import controller
+from wecubek8s.common import const
 from wecubek8s.common import exceptions
 from wecubek8s.common import utils as k8s_utils
+from wecubek8s.apps.plugin import log_sidecar
 from wecubek8s.apps.plugin import rules
 from wecubek8s.apps.plugin import api as plugin_api
 
@@ -23,11 +25,7 @@ class Cluster(controller.Plugin):
     allow_methods = ('POST', )
     name = 'k8s.plugin.cluster'
     
-    # 需要检查预解密的字段列表
-    # 注意：这里只列出可能以加密格式 {cipher_a}xxx 传入的字段
-    # 如果客户端传入的是明文，代码会自动跳过（通过 startswith 判断）
-    # 如果你确定 image_pull_password 总是明文，可以移除它
-    ENCRYPTED_FIELDS = ['token']  # image_pull_password 通常是明文，不需要预解密
+    ENCRYPTED_FIELDS = ['token']
 
     def set_item_default(self, item):
         defaults = {}
@@ -72,6 +70,7 @@ class Cluster(controller.Plugin):
     def validate_item_apply(self, item_index, item):
         clean_item = crud.ColumnValidator.get_clean_data(rules.cluster_rules, item, 'check')
         self.set_item_default(clean_item)
+        k8s_utils.get_image_pull_password(clean_item)
         # 在验证后、保存前解密客户端传入的加密字段
         clean_item = self.decrypt_incoming_fields(clean_item)
         return clean_item
@@ -106,9 +105,8 @@ class Deployment(controller.Plugin):
         if 'log_path' in item:
             log_path = item['log_path']
             if log_path is None or (isinstance(log_path, str) and log_path.strip() == ''):
-                # 空值，移除该字段，将使用默认值 /logs
+                # 空值由 apply 按部署配置解析
                 del item['log_path']
-                LOG.info('[Deployment] log_path is empty, will use default /logs for %s', item.get('name'))
             elif not log_path.startswith('/'):
                 # 非空值但格式不正确
                 raise exceptions.ValidationError(
@@ -117,9 +115,13 @@ class Deployment(controller.Plugin):
                 )
 
     def validate_item_apply(self, item_index, item):
+        # 先解析 envs 字符串（如果需要），与 StatefulSet 保持一致，方便 WeCube 传入
+        StatefulSet.parse_envs_if_string(self, item)
+        StatefulSet.add_default_envs(self, item)
         clean_item = crud.ColumnValidator.get_clean_data(rules.deployment_rules, item, 'check')
         self.set_item_default(clean_item)
         self.validate_log_path(clean_item)
+        clean_item['enable_log_sidecar'] = log_sidecar.parse_enabled(clean_item.get('enable_log_sidecar'))
         return clean_item
 
     def validate_item_destroy(self, item_index, item):
@@ -133,6 +135,22 @@ class Deployment(controller.Plugin):
 
     def destroy(self, reqid, operator, item_index, item, **kwargs):
         return plugin_api.Deployment().remove(item)
+
+    def validate_item_sync_pods_to_cmdb(self, item_index, item):
+        clean_item = crud.ColumnValidator.get_clean_data(rules.destroy_rules, item, 'check')
+        correlation_id = item.get('correlation_id')
+        if not correlation_id:
+            raise exceptions.ValidationError(
+                attribute='correlation_id',
+                msg=_('correlation_id is required')
+            )
+        clean_item['correlation_id'] = correlation_id
+        if not clean_item.get('namespace'):
+            clean_item['namespace'] = 'default'
+        return clean_item
+
+    def sync_pods_to_cmdb(self, reqid, operator, item_index, item, **kwargs):
+        return plugin_api.Deployment().sync_pods_to_cmdb(item)
 
 
 class StatefulSet(controller.Plugin):
@@ -189,7 +207,7 @@ class StatefulSet(controller.Plugin):
             }
             
             LOG.info('Querying pvc from CMDB with guid: %s, query_data: %s', guid, query_data)
-            response = cmdb_client.query('wecmdb', 'pvc', query_data)
+            response = cmdb_client.query('wecmdb', const.CmdbCI.PVC, query_data)
             LOG.debug('CMDB response received: %s', response)
             
             if response and response.get('data') and len(response['data']) > 0:
@@ -576,9 +594,8 @@ class StatefulSet(controller.Plugin):
         if 'log_path' in item:
             log_path = item['log_path']
             if log_path is None or (isinstance(log_path, str) and log_path.strip() == ''):
-                # 空值，移除该字段，将使用默认值 /logs
+                # 空值由 apply 按部署配置解析
                 del item['log_path']
-                LOG.info('[StatefulSet] log_path is empty, will use default /logs for %s', item.get('name'))
             elif not log_path.startswith('/'):
                 # 非空值但格式不正确
                 raise exceptions.ValidationError(
@@ -717,6 +734,7 @@ class StatefulSet(controller.Plugin):
         clean_item = crud.ColumnValidator.get_clean_data(rules.deployment_rules, item, 'check')
         self.set_item_default(clean_item)
         self.validate_log_path(clean_item)
+        clean_item['enable_log_sidecar'] = log_sidecar.parse_enabled(clean_item.get('enable_log_sidecar'))
         return clean_item
 
     def validate_item_destroy(self, item_index, item):
@@ -730,6 +748,22 @@ class StatefulSet(controller.Plugin):
 
     def destroy(self, reqid, operator, item_index, item, **kwargs):
         return plugin_api.StatefulSet().remove(item)
+
+    def validate_item_sync_pods_to_cmdb(self, item_index, item):
+        clean_item = crud.ColumnValidator.get_clean_data(rules.destroy_rules, item, 'check')
+        correlation_id = item.get('correlation_id')
+        if not correlation_id:
+            raise exceptions.ValidationError(
+                attribute='correlation_id',
+                msg=_('correlation_id is required')
+            )
+        clean_item['correlation_id'] = correlation_id
+        if not clean_item.get('namespace'):
+            clean_item['namespace'] = 'default'
+        return clean_item
+
+    def sync_pods_to_cmdb(self, reqid, operator, item_index, item, **kwargs):
+        return plugin_api.StatefulSet().sync_pods_to_cmdb(item)
 
 
 class DaemonSet(controller.Plugin):
@@ -970,9 +1004,7 @@ class SharedPVC(controller.Plugin):
 
 
 class PackageDeploy(controller.Plugin):
-    """
-    包部署接口：通过 K8s Job + init-container 镜像，将远程 tar.gz 包下载并解压到共享 PVC 的指定目录。
-    """
+    """规则包下载到指定 PVC，或 StatefulSet 同一模板下各副本的 PVC。"""
     allow_methods = ('POST',)
     name = 'k8s.plugin.package_deploy'
 
@@ -992,9 +1024,9 @@ class PackageDeploy(controller.Plugin):
             clean_item = crud.ColumnValidator.get_clean_data(rules.package_deploy_rules, item, 'check')
             self.set_item_default(clean_item)
             LOG.info('[PackageDeploy] validate_item_apply finished - correlation_id=%s, namespace=%s, pvc_name=%s, '
-                     'package_url=%s, target_path=%s',
+                     'target_path=%s',
                      clean_item.get('correlation_id'), clean_item.get('namespace'), clean_item.get('pvc_name'),
-                     clean_item.get('package_url'), clean_item.get('target_path'))
+                     clean_item.get('target_path'))
             return clean_item
         except Exception as e:
             LOG.error('[PackageDeploy] validate_item_apply failed - item_index=%s, correlation_id=%s, error=%s',

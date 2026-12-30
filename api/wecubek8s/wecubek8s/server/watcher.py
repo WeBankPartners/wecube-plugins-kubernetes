@@ -52,6 +52,7 @@ except Exception as e:
     traceback.print_exc()
 
 from wecubek8s.apps.model import api
+from wecubek8s.common import const
 from wecubek8s.common import wecube
 
 LOG = logging.getLogger(__name__)
@@ -200,7 +201,7 @@ def get_cmdb_client_with_fallback(pod_data, operation_name='CMDB operation'):
     #         }
     #         
     #         try:
-    #             cmdb_client.query('wecmdb', 'pod', test_query)
+    #             cmdb_client.query('wecmdb', const.CmdbCI.POD, test_query)
     #             # 查询成功（即使没有数据），说明token有效
     #             LOG.info('[%s] ✅ Creator token is VALID', operation_name)
     #             LOG.info('[%s] Using creator token for CMDB access (maintains data isolation)', 
@@ -348,7 +349,7 @@ def query_host_resource_guid(cmdb_client, pod_host_ip):
         }
         
         LOG.debug('Querying host_resource from CMDB for IP: %s', pod_host_ip)
-        response = cmdb_client.query('wecmdb', 'host_resource', query_data)
+        response = cmdb_client.query('wecmdb', const.CmdbCI.HOST_RESOURCE, query_data)
         
         if response and response.get('data') and len(response['data']) > 0:
             host_resource_guid = response['data'][0].get('guid')
@@ -363,6 +364,14 @@ def query_host_resource_guid(cmdb_client, pod_host_ip):
         LOG.error('Failed to query host_resource from CMDB for IP %s: %s', pod_host_ip, str(e))
     
     return None
+
+
+def apply_pod_ip_address(payload, pod_data):
+    """Copy K8s pod IP onto a CMDB create/update payload when present."""
+    pod_ip = (pod_data.get('ip_address') or '').strip()
+    if pod_ip:
+        payload['ip_address'] = pod_ip
+    return payload
 
 
 def query_statefulset_app_instance(k8s_client, statefulset_name, namespace):
@@ -406,6 +415,36 @@ def query_statefulset_app_instance(k8s_client, statefulset_name, namespace):
     return None
 
 
+def query_deployment_app_instance(k8s_client, deployment_name, namespace):
+    """查询 Deployment 的 app_instance（用于 Pod 漂移时创建新 Pod 记录）
+
+    从 K8s Deployment 的 annotations 中读取 app_instance（instanceId）。
+    """
+    if not k8s_client or not deployment_name or not namespace:
+        return None
+
+    try:
+        LOG.info('Reading Deployment from K8s: %s/%s', namespace, deployment_name)
+        deployment = k8s_client.get_deployment(deployment_name, namespace)
+
+        if deployment and deployment.metadata:
+            annotations = deployment.metadata.annotations or {}
+            app_instance_guid = annotations.get('wecube.io/app-instance')
+
+            if app_instance_guid:
+                LOG.info('Found app_instance from Deployment annotation: %s', app_instance_guid)
+                return app_instance_guid
+            LOG.warning('Deployment found but no wecube.io/app-instance annotation: %s/%s',
+                        namespace, deployment_name)
+        else:
+            LOG.warning('No Deployment found in K8s: %s/%s', namespace, deployment_name)
+    except Exception as e:
+        LOG.error('Failed to read Deployment from K8s: %s', str(e))
+        LOG.exception(e)
+
+    return None
+
+
 def test_query_all_pods_from_cmdb(cmdb_client):
     """测试函数：查询 CMDB 中所有 Pod 数据（不加过滤条件）
     
@@ -424,7 +463,7 @@ def test_query_all_pods_from_cmdb(cmdb_client):
         LOG.info('[TEST-Query-1] Attempting to query all pods without any filter...')
         try:
             # 空查询或者使用一个总是为真的条件
-            all_pods_response = cmdb_client.query('wecmdb', 'pod', {})
+            all_pods_response = cmdb_client.query('wecmdb', const.CmdbCI.POD, {})
             
             if all_pods_response:
                 LOG.info('[TEST-Query-1] ✅ Query successful!')
@@ -439,14 +478,15 @@ def test_query_all_pods_from_cmdb(cmdb_client):
                 if pod_count > 0:
                     LOG.info('[TEST-Query-1] 📋 Listing all pods:')
                     for idx, pod in enumerate(pods_data, 1):
-                        LOG.info('[TEST-Query-1]   [%d] guid=%s, code=%s, key_name=%s, asset_id=%s, state=%s, app_instance=%s',
+                        LOG.info('[TEST-Query-1]   [%d] guid=%s, code=%s, key_name=%s, asset_id=%s, state=%s, %s=%s',
                                 idx,
                                 pod.get('guid', 'N/A'),
                                 pod.get('code', 'N/A'),
                                 pod.get('key_name', 'N/A'),
                                 pod.get('asset_id', 'N/A'),
                                 pod.get('state', 'N/A'),
-                                pod.get('app_instance', 'N/A'))
+                                const.CmdbAttr.APP_INSTANCE,
+                                pod.get(const.CmdbAttr.APP_INSTANCE, 'N/A'))
                 else:
                     LOG.warning('[TEST-Query-1] ⚠️  No pods found in CMDB')
             else:
@@ -468,7 +508,7 @@ def test_query_all_pods_from_cmdb(cmdb_client):
             }
             LOG.info('[TEST-Query-2] Query data: %s', state_query)
             
-            state_pods_response = cmdb_client.query('wecmdb', 'pod', state_query)
+            state_pods_response = cmdb_client.query('wecmdb', const.CmdbCI.POD, state_query)
             
             if state_pods_response:
                 LOG.info('[TEST-Query-2] ✅ Query successful!')
@@ -480,13 +520,14 @@ def test_query_all_pods_from_cmdb(cmdb_client):
                 if pod_count > 0:
                     LOG.info('[TEST-Query-2] 📋 Listing pods in created_0 state:')
                     for idx, pod in enumerate(pods_data, 1):
-                        LOG.info('[TEST-Query-2]   [%d] guid=%s, code=%s, key_name=%s, asset_id=%s, app_instance=%s',
+                        LOG.info('[TEST-Query-2]   [%d] guid=%s, code=%s, key_name=%s, asset_id=%s, %s=%s',
                                 idx,
                                 pod.get('guid', 'N/A'),
                                 pod.get('code', 'N/A'),
                                 pod.get('key_name', 'N/A'),
                                 pod.get('asset_id', 'N/A'),
-                                pod.get('app_instance', 'N/A'))
+                                const.CmdbAttr.APP_INSTANCE,
+                                pod.get(const.CmdbAttr.APP_INSTANCE, 'N/A'))
                 else:
                     LOG.warning('[TEST-Query-2] ⚠️  No pods in created_0 state')
             else:
@@ -560,6 +601,7 @@ def sync_pod_to_cmdb_on_added(pod_data):
         pod_name = pod_data.get('name')
         pod_id = pod_data.get('asset_id')  # 使用 asset_id（cluster_id_pod_uid）而不是 id
         pod_host_ip = pod_data.get('host_ip')
+        pod_ip = (pod_data.get('ip_address') or '').strip()
         cluster_id = pod_data.get('cluster_id')
         pod_namespace = pod_data.get('namespace')
         
@@ -567,13 +609,13 @@ def sync_pod_to_cmdb_on_added(pod_data):
             LOG.warning('Pod name, asset_id or cluster_id missing, skipping CMDB sync: %s', pod_data)
             return (None, False)
         
-        # ===== 【新增】等待 Pod 调度完成（获取 host_ip）=====
+        # ===== 【新增】等待 Pod 调度完成（获取 host_ip / pod_ip）=====
         # Pod 在 Pending 状态时没有 host_ip，需要等待调度完成
         # 总共等待 120 秒（通常 Pod 调度很快），每 5 秒检查一次
         POD_SCHEDULE_MAX_WAIT = 120  # 最多等待 120 秒（缩短等待时间）
         POD_SCHEDULE_CHECK_INTERVAL = 5  # 每 5 秒检查一次（加快检查频率）
         
-        if not pod_host_ip:
+        if not pod_host_ip or not pod_ip:
             LOG.info('='*60)
             LOG.info('⏳ Pod has no host_ip yet (Pending状态), waiting for scheduling...')
             LOG.info('   Will check every %d seconds (max wait: %d seconds)', 
@@ -609,17 +651,22 @@ def sync_pod_to_cmdb_on_added(pod_data):
                     
                     try:
                         pod_obj = k8s_client.get_pod(pod_name, pod_namespace)
-                        if pod_obj and pod_obj.status and pod_obj.status.host_ip:
-                            pod_host_ip = pod_obj.status.host_ip
-                            # 更新 pod_data，供后续使用
-                            pod_data['host_ip'] = pod_host_ip
-                            LOG.info('[Wait %d/%d] ✅ Pod scheduled! host_ip: %s', 
-                                     wait_attempt, int(POD_SCHEDULE_MAX_WAIT / POD_SCHEDULE_CHECK_INTERVAL), 
-                                     pod_host_ip)
-                            break
-                        else:
-                            LOG.info('[Wait %d/%d] Still pending, no host_ip yet', 
-                                     wait_attempt, int(POD_SCHEDULE_MAX_WAIT / POD_SCHEDULE_CHECK_INTERVAL))
+                        if pod_obj and pod_obj.status:
+                            if pod_obj.status.host_ip:
+                                pod_host_ip = pod_obj.status.host_ip
+                                pod_data['host_ip'] = pod_host_ip
+                            pod_status_ip = getattr(pod_obj.status, 'pod_ip', None) or ''
+                            if pod_status_ip:
+                                pod_ip = pod_status_ip
+                                pod_data['ip_address'] = pod_ip
+                            if pod_host_ip and pod_ip:
+                                LOG.info('[Wait %d/%d] ✅ Pod scheduled! host_ip: %s, ip_address: %s',
+                                         wait_attempt, int(POD_SCHEDULE_MAX_WAIT / POD_SCHEDULE_CHECK_INTERVAL),
+                                         pod_host_ip, pod_ip)
+                                break
+                        LOG.info('[Wait %d/%d] Still pending, host_ip: %s, ip_address: %s',
+                                 wait_attempt, int(POD_SCHEDULE_MAX_WAIT / POD_SCHEDULE_CHECK_INTERVAL),
+                                 pod_host_ip or 'N/A', pod_ip or 'N/A')
                     except Exception as pod_check_err:
                         LOG.warning('[Wait %d/%d] Failed to query Pod: %s', 
                                     wait_attempt, int(POD_SCHEDULE_MAX_WAIT / POD_SCHEDULE_CHECK_INTERVAL), 
@@ -647,8 +694,8 @@ def sync_pod_to_cmdb_on_added(pod_data):
                 return (None, False)
         
         LOG.info('='*60)
-        LOG.info('Syncing POD.ADDED to CMDB: pod=%s, namespace=%s, asset_id=%s, host_ip=%s, cluster_id=%s', 
-                 pod_name, pod_namespace or 'N/A', pod_id, pod_host_ip or 'N/A', cluster_id)
+        LOG.info('Syncing POD.ADDED to CMDB: pod=%s, namespace=%s, asset_id=%s, ip_address=%s, host_ip=%s, cluster_id=%s',
+                 pod_name, pod_namespace or 'N/A', pod_id, pod_ip or 'N/A', pod_host_ip or 'N/A', cluster_id)
         
         # 检查是否是预期创建的 Pod（调用但不消费缓存，仅用于日志）
         # 真正的消费会在 notify_pod 中进行
@@ -746,7 +793,7 @@ def sync_pod_to_cmdb_on_added(pod_data):
                 LOG.info('[HYBRID-CHECK] Querying CMDB for pre-created record by code (pod name): %s', pod_name)
                 LOG.info('[HYBRID-CHECK] Query data: %s', query_data)
                 
-                cmdb_response = cmdb_client.query('wecmdb', 'pod', query_data)
+                cmdb_response = cmdb_client.query('wecmdb', const.CmdbCI.POD, query_data)
                 found_count = len(cmdb_response.get('data', [])) if cmdb_response else 0
                 
                 LOG.info('[HYBRID-CHECK] Query result: found %d record(s)', found_count)
@@ -813,7 +860,7 @@ def sync_pod_to_cmdb_on_added(pod_data):
             LOG.info('[Step 1.1] Initial query: Checking if Pod record exists by code (pod name): %s', pod_name)
             LOG.info('[Step 1.1] Query data: %s', query_data)
             
-            cmdb_response = cmdb_client.query('wecmdb', 'pod', query_data)
+            cmdb_response = cmdb_client.query('wecmdb', const.CmdbCI.POD, query_data)
             found_count = len(cmdb_response.get('data', [])) if cmdb_response else 0
             
             LOG.info('[Step 1.1] Query result: found %d record(s)', found_count)
@@ -839,7 +886,7 @@ def sync_pod_to_cmdb_on_added(pod_data):
             }
             
             LOG.info('[BACKUP-DRIFT-CHECK] Querying CMDB with exact match...')
-            drift_response = cmdb_client.query('wecmdb', 'pod', drift_query_data)
+            drift_response = cmdb_client.query('wecmdb', const.CmdbCI.POD, drift_query_data)
             drift_records = drift_response.get('data', []) if drift_response else []
             
             LOG.info('[BACKUP-DRIFT-CHECK] Found %d record(s) with same pod name', len(drift_records))
@@ -875,7 +922,7 @@ def sync_pod_to_cmdb_on_added(pod_data):
                 
                 try:
                     # 删除旧记录
-                    cmdb_client.delete('wecmdb', 'pod', [{'guid': old_record.get('guid')}])
+                    cmdb_client.delete('wecmdb', const.CmdbCI.POD, [{'guid': old_record.get('guid')}])
                     LOG.info('[BACKUP-DRIFT-DELETE] ✅ Successfully deleted stale Pod record')
                     LOG.info('[BACKUP-DRIFT-DELETE]    GUID: %s', old_record.get('guid'))
                     LOG.info('[BACKUP-DRIFT-DELETE]    asset_id: %s', old_record.get('asset_id'))
@@ -886,7 +933,7 @@ def sync_pod_to_cmdb_on_added(pod_data):
                         'timestamp': time.time(),
                         'guid': old_record.get('guid'),
                         'old_asset_id': old_record.get('asset_id'),
-                        'host_ip': old_record.get('host_resource'),
+                        'host_ip': old_record.get(const.CmdbAttr.HOST_RESOURCE),
                         'cluster_id': cluster_id
                     }
                     with _recently_deleted_pods_lock:
@@ -938,7 +985,7 @@ def sync_pod_to_cmdb_on_added(pod_data):
                 LOG.info('[Step 1.3] [Retry %d/%d] Querying CMDB by code (pod name): %s', 
                         attempt, actual_max_retries, pod_name)
                 
-                cmdb_response = cmdb_client.query('wecmdb', 'pod', query_data)
+                cmdb_response = cmdb_client.query('wecmdb', const.CmdbCI.POD, query_data)
                 found_count = len(cmdb_response.get('data', [])) if cmdb_response else 0
                 
                 LOG.info('[Step 1.3] [Retry %d/%d] Query result: found %d record(s)', 
@@ -973,15 +1020,27 @@ def sync_pod_to_cmdb_on_added(pod_data):
             # ===== 新增逻辑：创建 Pod 记录（处理 Pod 漂移场景）=====
             LOG.info('🆕 Attempting to CREATE new Pod record in CMDB (drift/eviction scenario)')
             
-            # 步骤1：获取 app_instance（从 StatefulSet 的 annotation）
+            # 步骤1：获取 app_instance（从 StatefulSet / Deployment 的 annotation）
             statefulset_name = pod_data.get('statefulset_name')  # 从 Pod 的 owner_references 获取
+            deployment_name = pod_data.get('deployment_name')
             pod_namespace = pod_data.get('namespace')
-            app_instance_guid = None
-            
-            if statefulset_name and pod_namespace:
-                LOG.info('[CREATE-Step-1] Pod belongs to StatefulSet: %s/%s', pod_namespace, statefulset_name)
-                LOG.info('[CREATE-Step-1] Reading app_instance from StatefulSet annotation...')
-                
+            app_instance_guid = (pod_data.get('annotations') or {}).get('wecube.io/app-instance')
+            if app_instance_guid:
+                LOG.info('[CREATE-Step-1] Found app_instance from Pod annotation: %s', app_instance_guid)
+            workload_kind = None
+            workload_name = None
+            if statefulset_name:
+                workload_kind, workload_name = 'StatefulSet', statefulset_name
+            elif deployment_name:
+                workload_kind, workload_name = 'Deployment', deployment_name
+
+            if app_instance_guid:
+                pass
+            elif workload_name and pod_namespace:
+                LOG.info('[CREATE-Step-1] Pod belongs to %s: %s/%s',
+                         workload_kind, pod_namespace, workload_name)
+                LOG.info('[CREATE-Step-1] Reading app_instance from %s annotation...', workload_kind)
+
                 # 查询集群配置以创建 K8s 客户端
                 try:
                     cluster_list = api.db_resource.Cluster().list({'id': cluster_id})
@@ -990,45 +1049,49 @@ def sync_pod_to_cmdb_on_added(pod_data):
                         LOG.error('[CREATE-Step-1] Cannot create K8s client, aborting')
                         LOG.warning('='*60)
                         return (None, False)
-                    
+
                     cluster_info = cluster_list[0]
-                    
+
                     # 确保 api_server 有正确的协议前缀
                     from wecubek8s.common import k8s
                     api_server = cluster_info['api_server']
                     if not api_server.startswith('https://') and not api_server.startswith('http://'):
                         api_server = 'https://' + api_server
-                    
+
                     # 创建 K8s 客户端
                     k8s_auth = k8s.AuthToken(api_server, cluster_info['token'])
                     k8s_client = k8s.Client(k8s_auth)
-                    
-                    # 从 StatefulSet 的 annotation 中读取 app_instance
-                    app_instance_guid = query_statefulset_app_instance(k8s_client, statefulset_name, pod_namespace)
-                    
+
+                    if workload_kind == 'StatefulSet':
+                        app_instance_guid = query_statefulset_app_instance(
+                            k8s_client, workload_name, pod_namespace)
+                    else:
+                        app_instance_guid = query_deployment_app_instance(
+                            k8s_client, workload_name, pod_namespace)
+
                     if app_instance_guid:
                         LOG.info('[CREATE-Step-1] ✅ Found app_instance: %s', app_instance_guid)
                     else:
-                        LOG.error('[CREATE-Step-1] ❌ Cannot find app_instance from StatefulSet annotation')
-                        LOG.error('[CREATE-Step-1] StatefulSet: %s/%s', pod_namespace, statefulset_name)
-                        LOG.error('[CREATE-Step-1] This StatefulSet was created without instanceId parameter')
+                        LOG.error('[CREATE-Step-1] ❌ Cannot find app_instance from %s annotation', workload_kind)
+                        LOG.error('[CREATE-Step-1] %s: %s/%s', workload_kind, pod_namespace, workload_name)
+                        LOG.error('[CREATE-Step-1] This %s was created without instanceId parameter', workload_kind)
                         LOG.error('[CREATE-Step-1] Solution: Add annotation manually or recreate with instanceId:')
-                        LOG.error('[CREATE-Step-1]   kubectl annotate statefulset %s -n %s wecube.io/app-instance=<guid> --overwrite', 
-                                 statefulset_name, pod_namespace)
+                        LOG.error('[CREATE-Step-1]   kubectl annotate %s %s -n %s wecube.io/app-instance=<guid> --overwrite',
+                                 workload_kind.lower(), workload_name, pod_namespace)
                         LOG.error('[CREATE-Step-1] Cannot create Pod without app_instance, aborting')
                         LOG.warning('='*60)
                         return (None, False)
-                        
+
                 except Exception as e:
-                    LOG.error('[CREATE-Step-1] ❌ Failed to read StatefulSet annotation: %s', str(e))
+                    LOG.error('[CREATE-Step-1] ❌ Failed to read %s annotation: %s', workload_kind, str(e))
                     LOG.exception(e)
                     LOG.error('[CREATE-Step-1] Cannot create Pod without app_instance, aborting')
                     LOG.warning('='*60)
                     return (None, False)
             else:
-                LOG.error('[CREATE-Step-1] ❌ Pod has no StatefulSet owner or namespace is missing')
-                LOG.error('[CREATE-Step-1] statefulset_name: %s, namespace: %s', statefulset_name or 'None', pod_namespace or 'None')
-                LOG.error('[CREATE-Step-1] This Pod may not be managed by StatefulSet')
+                LOG.error('[CREATE-Step-1] ❌ Pod has no StatefulSet/Deployment owner or namespace is missing')
+                LOG.error('[CREATE-Step-1] statefulset_name: %s, deployment_name: %s, namespace: %s',
+                           statefulset_name or 'None', deployment_name or 'None', pod_namespace or 'None')
                 LOG.error('[CREATE-Step-1] Cannot create Pod without app_instance, aborting')
                 LOG.warning('='*60)
                 return (None, False)
@@ -1077,17 +1140,18 @@ def sync_pod_to_cmdb_on_added(pod_data):
                 'code': pod_name,
                 'key_name': pod_name,
                 'asset_id': pod_id,  # K8s UID（带 cluster_id 前缀）
-                'app_instance': app_instance_guid,  # 从 StatefulSet 继承（必需）
-                'host_resource': host_resource_guid,  # 从 host_ip 查询（必需）
+                const.CmdbAttr.APP_INSTANCE: app_instance_guid,  # 从 StatefulSet 继承（必需）
+                const.CmdbAttr.HOST_RESOURCE: host_resource_guid,  # 从 host_ip 查询（必需）
                 'state': 'created_0'  # 默认状态
             }
+            apply_pod_ip_address(create_data, pod_data)
             
             LOG.info('[CREATE-Step-4] Create data: %s', create_data)
             
             try:
                 # CMDB 的 code 字段有唯一性约束，天然支持跨进程去重
                 # 如果多个 watcher 同时创建，只有一个会成功，其他会失败（然后查询到已存在的记录）
-                create_response = cmdb_client.create('wecmdb', 'pod', [create_data])
+                create_response = cmdb_client.create('wecmdb', const.CmdbCI.POD, [create_data])
                 
                 if create_response and create_response.get('data') and len(create_response['data']) > 0:
                     created_pod = create_response['data'][0]
@@ -1125,7 +1189,7 @@ def sync_pod_to_cmdb_on_added(pod_data):
                     time.sleep(1)  # 等待 1 秒确保其他 watcher 创建完成
                     
                     # 重新查询
-                    retry_response = cmdb_client.query('wecmdb', 'pod', query_data)
+                    retry_response = cmdb_client.query('wecmdb', const.CmdbCI.POD, query_data)
                     if retry_response and retry_response.get('data') and len(retry_response['data']) > 0:
                         existing_pod = retry_response['data'][0]
                         existing_guid = existing_pod.get('guid')
@@ -1139,10 +1203,11 @@ def sync_pod_to_cmdb_on_added(pod_data):
                             update_data = {
                                 'guid': existing_guid,
                                 'asset_id': pod_id,
-                                'host_resource': host_resource_guid  # 确保 host_resource 也更新
+                                const.CmdbAttr.HOST_RESOURCE: host_resource_guid
                             }
+                            apply_pod_ip_address(update_data, pod_data)
                             
-                            cmdb_client.update('wecmdb', 'pod', [update_data])
+                            cmdb_client.update('wecmdb', const.CmdbCI.POD, [update_data])
                             LOG.info('[CREATE-Step-4] ✅ Updated asset_id and host_resource successfully')
                         
                         LOG.info('='*60)
@@ -1163,8 +1228,8 @@ def sync_pod_to_cmdb_on_added(pod_data):
             existing_pod = cmdb_response['data'][0]
             pod_guid = existing_pod.get('guid')
             existing_asset_id = existing_pod.get('asset_id')
-            existing_host_resource = existing_pod.get('host_resource')
-            existing_app_instance = existing_pod.get('app_instance')  # 读取已有的 app_instance
+            existing_host_resource = existing_pod.get(const.CmdbAttr.HOST_RESOURCE)
+            existing_app_instance = existing_pod.get(const.CmdbAttr.APP_INSTANCE)
             
             LOG.info('[Step 2] Found existing pod by code: guid=%s, asset_id=%s', 
                     pod_guid, existing_asset_id or 'NULL')
@@ -1201,7 +1266,7 @@ def sync_pod_to_cmdb_on_added(pod_data):
                         "condition": pod_id
                     }
                 }
-                check_response = cmdb_client.query('wecmdb', 'pod', check_query)
+                check_response = cmdb_client.query('wecmdb', const.CmdbCI.POD, check_query)
                 
                 if check_response and check_response.get('data'):
                     for duplicate_pod in check_response['data']:
@@ -1210,7 +1275,7 @@ def sync_pod_to_cmdb_on_added(pod_data):
                             LOG.warning('⚠️  Found duplicate pod with same asset_id %s (guid=%s), deleting...', 
                                        pod_id, dup_guid)
                             try:
-                                cmdb_client.delete('wecmdb', 'pod', [{'guid': dup_guid}])
+                                cmdb_client.delete('wecmdb', const.CmdbCI.POD, [{'guid': dup_guid}])
                                 LOG.info('✅ Deleted duplicate pod record: guid=%s', dup_guid)
                             except Exception as del_err:
                                 LOG.error('Failed to delete duplicate pod: %s', str(del_err))
@@ -1219,6 +1284,7 @@ def sync_pod_to_cmdb_on_added(pod_data):
                 'guid': pod_guid,
                 'asset_id': pod_id  # 更新 K8s UID
             }
+            apply_pod_ip_address(update_data, pod_data)
             
             # 查询并更新 host_resource（Pod 可能调度到不同节点或发生漂移）
             host_resource_guid = None
@@ -1235,7 +1301,7 @@ def sync_pod_to_cmdb_on_added(pod_data):
                     else:
                         LOG.info('✓ Host unchanged: %s (IP: %s)', host_resource_guid, pod_host_ip)
                     # 设置 host_resource（确保数据一致性）
-                    update_data['host_resource'] = host_resource_guid
+                    update_data[const.CmdbAttr.HOST_RESOURCE] = host_resource_guid
                 else:
                     LOG.error('[Step 2] ❌ Cannot find host_resource for IP %s in CMDB', pod_host_ip)
                     LOG.error('[Step 2] Cannot update Pod without host_resource')
@@ -1270,11 +1336,11 @@ def sync_pod_to_cmdb_on_added(pod_data):
             # 只有在 apply API 没设置时才可能需要更新，但那是 apply 的 bug，watcher 不处理
             
             try:
-                update_response = cmdb_client.update('wecmdb', 'pod', [update_data])
+                update_response = cmdb_client.update('wecmdb', const.CmdbCI.POD, [update_data])
                 LOG.info('[Step 2] ✅ Successfully UPDATED pod in CMDB')
                 LOG.info('   Pod: %s (guid: %s)', pod_name, pod_guid)
                 LOG.info('   asset_id: %s', pod_id)
-                LOG.info('   host_resource: %s', update_data.get('host_resource', 'NOT_CHANGED'))
+                LOG.info('   %s: %s', const.CmdbAttr.HOST_RESOURCE, update_data.get(const.CmdbAttr.HOST_RESOURCE, 'NOT_CHANGED'))
                 LOG.info('='*60)
                 
                 # 【修复】判断是否需要发送通知
@@ -1348,15 +1414,16 @@ def sync_pod_to_cmdb_on_added(pod_data):
                         'code': pod_name,
                         'key_name': pod_name,
                         'asset_id': pod_id,
-                        'app_instance': app_instance_guid,  # 必需
-                        'host_resource': host_resource_guid,  # 必需
+                        const.CmdbAttr.APP_INSTANCE: app_instance_guid,  # 必需
+                        const.CmdbAttr.HOST_RESOURCE: host_resource_guid,  # 必需
                         'state': 'created_0'
                     }
+                    apply_pod_ip_address(create_data, pod_data)
                     
                     LOG.info('[Step 2-Fallback] Create data: %s', create_data)
                     
                     try:
-                        create_response = cmdb_client.create('wecmdb', 'pod', [create_data])
+                        create_response = cmdb_client.create('wecmdb', const.CmdbCI.POD, [create_data])
                         
                         if create_response and create_response.get('data') and len(create_response['data']) > 0:
                             created_pod = create_response['data'][0]
@@ -1368,7 +1435,7 @@ def sync_pod_to_cmdb_on_added(pod_data):
                             LOG.info('   Pod GUID: %s', created_guid)
                             LOG.info('   asset_id: %s', pod_id)
                             LOG.info('   app_instance: %s', app_instance_guid)
-                            LOG.info('   host_resource: %s', create_data.get('host_resource', 'N/A'))
+                            LOG.info('   %s: %s', const.CmdbAttr.HOST_RESOURCE, create_data.get(const.CmdbAttr.HOST_RESOURCE, 'N/A'))
                             LOG.info('   🔔 This is a POD DRIFT scenario - WeCube notification WILL be sent')
                             LOG.info('='*60)
                             # 返回 (guid, is_pod_drift=True) 标记这是 Pod 漂移场景，需要发送通知
@@ -1464,7 +1531,7 @@ def sync_pod_to_cmdb_on_deleted(pod_data):
         }
         
         LOG.info('[Query-1] Querying CMDB by code (pod name): %s', pod_name)
-        cmdb_response = cmdb_client.query('wecmdb', 'pod', query_data)
+        cmdb_response = cmdb_client.query('wecmdb', const.CmdbCI.POD, query_data)
         LOG.info('[Query-1] Response status: %s', 
                 'SUCCESS' if cmdb_response and cmdb_response.get('data') else 'NO DATA')
         
@@ -1492,7 +1559,7 @@ def sync_pod_to_cmdb_on_deleted(pod_data):
                     "condition": pod_name
                 }
             }
-            cmdb_response_keyname = cmdb_client.query('wecmdb', 'pod', query_by_keyname)
+            cmdb_response_keyname = cmdb_client.query('wecmdb', const.CmdbCI.POD, query_by_keyname)
             LOG.info('[Query-2] Response status: %s', 
                     'SUCCESS' if cmdb_response_keyname and cmdb_response_keyname.get('data') else 'NO DATA')
             
@@ -1518,7 +1585,7 @@ def sync_pod_to_cmdb_on_deleted(pod_data):
                         }
                     }
                     
-                    cmdb_response_by_id = cmdb_client.query('wecmdb', 'pod', query_by_asset_id)
+                    cmdb_response_by_id = cmdb_client.query('wecmdb', const.CmdbCI.POD, query_by_asset_id)
                     LOG.info('[Query-3] Response status: %s', 
                             'SUCCESS' if cmdb_response_by_id and cmdb_response_by_id.get('data') else 'NO DATA')
                     
@@ -1548,7 +1615,7 @@ def sync_pod_to_cmdb_on_deleted(pod_data):
             try:
                 LOG.info('[Query-4-Fuzzy] Step 1: Query all pods')
                 fuzzy_query = {}
-                fuzzy_response = cmdb_client.query('wecmdb', 'pod', fuzzy_query)
+                fuzzy_response = cmdb_client.query('wecmdb', const.CmdbCI.POD, fuzzy_query)
                 
                 if fuzzy_response and fuzzy_response.get('data') and len(fuzzy_response['data']) > 0:
                     total_pods = len(fuzzy_response['data'])
@@ -1747,7 +1814,7 @@ def sync_pod_to_cmdb_on_deleted(pod_data):
             LOG.info('')
             
             LOG.info('[DELETE] Executing CMDB delete operation...')
-            cmdb_client.delete('wecmdb', 'pod', [{'guid': pod_guid}])
+            cmdb_client.delete('wecmdb', const.CmdbCI.POD, [{'guid': pod_guid}])
             
             LOG.info('='*60)
             LOG.info('✅ Successfully deleted pod from CMDB')
@@ -1766,7 +1833,7 @@ def sync_pod_to_cmdb_on_deleted(pod_data):
                 'timestamp': time.time(),
                 'guid': pod_guid,
                 'old_asset_id': existing_asset_id,  # 使用 CMDB 中的 asset_id（可能是旧的）
-                'host_ip': existing_pod.get('host_resource') if existing_pod else None,  # 保存旧的 host_resource
+                'host_ip': existing_pod.get(const.CmdbAttr.HOST_RESOURCE) if existing_pod else None,
                 'cluster_id': cluster_id,  # 保存 cluster_id 供日志使用（非 key 的一部分）
                 'uid_mismatch': uid_mismatch_detected  # 标记是否 UID 不匹配
             }
