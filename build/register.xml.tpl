@@ -414,11 +414,11 @@
             <interface action="deploy" path="/kubernetes/v1/packages/deploy" httpMethod="POST" isAsyncProcessing="N" type="EXECUTION">
                 <inputParameters>
                     <parameter datatype="string" mappingType="constant" required="Y" description="cluster name">cluster</parameter>
-                    <parameter datatype="string" mappingType="constant" required="Y" description="associated ci data id, also used as unique job identifier">correlation_id</parameter>
+                    <parameter datatype="string" mappingType="constant" required="Y" description="workload GUID to resolve mounted volumes, or another CI ID for direct PVC addressing">correlation_id</parameter>
                     <parameter datatype="string" mappingType="constant" required="N" description="namespace(default: default)">namespace</parameter>
-                    <parameter datatype="string" mappingType="constant" required="Y" description="download url of the tar.gz package">package_url</parameter>
-                    <parameter datatype="string" mappingType="constant" required="Y" description="existing PVC name; for a StatefulSet claim template, pass any current replica's PVC to deploy to all its replicas">pvc_name</parameter>
-                    <parameter datatype="string" mappingType="constant" required="N" description="target sub-directory inside each PVC (default: /)">target_path</parameter>
+                    <parameter datatype="string" mappingType="constant" required="Y" description="package URL (download only)">package_url</parameter>
+                    <parameter datatype="string" mappingType="constant" required="Y" description="workload claim template or shared volume name, or full PVC name. StatefulSet templates target all current replicas">pvc_name</parameter>
+                    <parameter datatype="string" mappingType="constant" required="N" description="absolute container directory for workload requests, or a relative directory (default: / for mount root)">target_path</parameter>
                 </inputParameters>
                 <outputParameters>
                     <parameter datatype="string">errorCode</parameter>

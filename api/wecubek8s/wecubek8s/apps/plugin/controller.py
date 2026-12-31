@@ -1004,7 +1004,7 @@ class SharedPVC(controller.Plugin):
 
 
 class PackageDeploy(controller.Plugin):
-    """规则包下载到指定 PVC，或 StatefulSet 同一模板下各副本的 PVC。"""
+    """按工作负载卷及容器目录下发规则包，兼容直接指定 PVC 的请求。"""
     allow_methods = ('POST',)
     name = 'k8s.plugin.package_deploy'
 

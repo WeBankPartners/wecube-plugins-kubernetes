@@ -580,7 +580,7 @@ package_deploy_rules = [
                          rule=validator.LengthValidator(1, 255),
                          validate_on=['check:M'],
                          nullable=False),
-    # CMDB correlation_id，同时作为 Job 名称的唯一来源
+    # 工作负载 GUID 用于定位工作负载。其他 CI 的 GUID 沿用直接指定 PVC 的方式。
     crud.ColumnValidator(field='correlation_id',
                          rule=validator.LengthValidator(1, 64),
                          validate_on=['check:M'],
@@ -590,17 +590,17 @@ package_deploy_rules = [
                          rule=validator.LengthValidator(0, 255),
                          validate_on=['check:O'],
                          nullable=True),
-    # tar.gz 包的下载 URL
+    # 规则包下载 URL，保留原文件
     crud.ColumnValidator(field='package_url',
                          rule=validator.LengthValidator(1, 2048),
                          validate_on=['check:M'],
                          nullable=False),
-    # 已有 PVC 的完整名称。传入任一 StatefulSet 副本的模板 PVC 可部署到整组。
+    # 工作负载的卷模板名、共享卷名或实际 PVC 名。独立卷下发到当前全部副本。
     crud.ColumnValidator(field='pvc_name',
                          rule=validator.LengthValidator(1, 255),
                          validate_on=['check:M'],
                          nullable=False),
-    # PVC 内的目标目录，默认 '/'。
+    # 工作负载支持容器绝对路径，也可传相对目录。默认 '/' 表示挂载根目录。
     crud.ColumnValidator(field='target_path',
                          rule=validator.LengthValidator(0, 1024),
                          validate_on=['check:O'],

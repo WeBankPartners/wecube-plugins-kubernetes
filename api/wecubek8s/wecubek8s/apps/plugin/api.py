@@ -6,6 +6,7 @@ import logging
 import time
 import hashlib
 from copy import deepcopy
+from pathlib import PurePosixPath
 from urllib.parse import parse_qs, urlsplit
 
 from talos.core import config
@@ -4549,7 +4550,7 @@ class SharedPVC:
 
 
 class PackageDeploy:
-    """Download a package into a standalone PVC or a StatefulSet claim template's current PVCs."""
+    """Download a package to a workload volume or directly to an existing PVC."""
 
     # Job 等待超时（秒）
     JOB_WAIT_TIMEOUT = 600
@@ -4583,42 +4584,125 @@ class PackageDeploy:
             suffix = hashlib.sha256(identity.encode('utf-8')).hexdigest()[:16]
         return 'pkg-deploy-%s' % suffix
 
-    def _target_pvcs(self, k8s_client, namespace, pvc_name):
-        pvc = k8s_client.get_pvc(pvc_name, namespace)
-        if pvc is None:
-            raise exceptions.ValidationError(
-                attribute='pvc_name', msg='PVC %s/%s does not exist' % (namespace, pvc_name))
+    @staticmethod
+    def _replica_names(statefulset, template_name):
+        spec = statefulset.spec
+        start = getattr(getattr(spec, 'ordinals', None), 'start', None) or 0
+        replicas = 1 if spec.replicas is None else spec.replicas
+        return ['%s-%s-%d' % (template_name, statefulset.metadata.name, i)
+                for i in range(start, start + replicas)]
 
-        _, separator, ordinal_text = pvc_name.rpartition('-')
-        matches = []
-        if separator and ordinal_text.isascii() and ordinal_text.isdecimal():
-            ordinal = int(ordinal_text)
-            for statefulset in k8s_client.list_statefulset(namespace).items:
-                spec = statefulset.spec
-                start = getattr(getattr(spec, 'ordinals', None), 'start', None) or 0
-                replicas = 1 if spec.replicas is None else spec.replicas
-                for template in spec.volume_claim_templates or []:
-                    prefix = '%s-%s-' % (template.metadata.name, statefulset.metadata.name)
-                    if pvc_name == '%s%d' % (prefix, ordinal):
-                        matches.append((prefix, range(start, start + replicas)))
-
-        if not matches:
-            return [pvc], False
-        if len(matches) != 1:
-            raise exceptions.ValidationError(
-                attribute='pvc_name', msg='PVC %s matches more than one StatefulSet claim template' % pvc_name)
-        prefix, ordinals = matches[0]
-        if ordinal not in ordinals:
-            raise exceptions.ValidationError(
-                attribute='pvc_name', msg='PVC %s is outside the current StatefulSet replica range' % pvc_name)
-
-        names = ['%s%d' % (prefix, index) for index in ordinals]
+    @staticmethod
+    def _claims(k8s_client, namespace, names):
+        if len(names) == 1:
+            pvc = k8s_client.get_pvc(names[0], namespace)
+            if pvc is None:
+                raise exceptions.ValidationError(
+                    attribute='pvc_name', msg='PVC %s/%s does not exist' % (namespace, names[0]))
+            return [pvc]
         claims = {item.metadata.name: item for item in k8s_client.list_pvc(namespace).items}
         missing = [name for name in names if name not in claims]
         if missing:
             raise exceptions.ValidationError(
                 attribute='pvc_name', msg='StatefulSet PVCs do not exist yet: %s' % ', '.join(missing))
-        return [claims[name] for name in names], True
+        return [claims[name] for name in names]
+
+    def _target_pvcs(self, k8s_client, namespace, pvc_name):
+        """Legacy requests identify a standalone PVC or one existing replica by its full name."""
+        prefix, separator, ordinal = pvc_name.rpartition('-')
+        matches = []
+        if separator and ordinal.isascii() and ordinal.isdecimal() and str(int(ordinal)) == ordinal:
+            for sts in k8s_client.list_statefulset(namespace).items:
+                for template in sts.spec.volume_claim_templates or []:
+                    if prefix == '%s-%s' % (template.metadata.name, sts.metadata.name):
+                        matches.append(self._replica_names(sts, template.metadata.name))
+        if not matches:
+            return self._claims(k8s_client, namespace, [pvc_name]), False
+        if len(matches) != 1:
+            raise exceptions.ValidationError(
+                attribute='pvc_name', msg='PVC %s matches more than one StatefulSet claim template' % pvc_name)
+        if pvc_name not in matches[0]:
+            raise exceptions.ValidationError(
+                attribute='pvc_name', msg='PVC %s is outside the current StatefulSet replica range' % pvc_name)
+        return self._claims(k8s_client, namespace, matches[0]), True
+
+    @staticmethod
+    def _volume_path(pod_spec, volume_name, target_path):
+        """Map an application directory to a directory relative to the root mounted by the Job."""
+        target = PurePosixPath(target_path or '/')
+        if '..' in target.parts or target.root == '//':
+            raise exceptions.ValidationError(attribute='target_path', msg='Invalid target path: %s' % target)
+        # "/" is the existing default. Relative paths are relative to the mounted directory.
+        if target == PurePosixPath('/'):
+            target = PurePosixPath('.')
+        mounts = set()
+        for container in pod_spec.containers:
+            for mount in container.volume_mounts or []:
+                if mount.name != volume_name:
+                    continue
+                root = PurePosixPath(mount.mount_path)
+                if target.is_absolute() and target != root and root not in target.parents:
+                    continue
+                if mount.sub_path_expr:
+                    raise exceptions.ValidationError(
+                        attribute='target_path', msg='Cannot resolve subPathExpr for volume %s' % volume_name)
+                relative = target.relative_to(root) if target.is_absolute() else target
+                destination = root / relative
+                for other in container.volume_mounts:
+                    nested = PurePosixPath(other.mount_path)
+                    if root in nested.parents and (nested == destination or nested in destination.parents):
+                        raise exceptions.ValidationError(
+                            attribute='target_path', msg='Target is covered by another mount at %s' % nested)
+                mounts.add((root, PurePosixPath(mount.sub_path or '.'), relative))
+        if len(mounts) != 1:
+            raise exceptions.ValidationError(
+                attribute='target_path',
+                msg='Expected one mount for volume %s at %s, found %s' % (volume_name, target, sorted(mounts)))
+        _, sub_path, relative = mounts.pop()
+        if sub_path.is_absolute() or '..' in sub_path.parts:
+            raise exceptions.ValidationError(attribute='target_path', msg='Invalid volume subPath: %s' % sub_path)
+        path = sub_path / relative
+        return '/' if path == PurePosixPath('.') else str(path)
+
+    def _workload_target(self, k8s_client, data):
+        """Resolve the workload first. A literal PVC can coexist with a template of the same name."""
+        namespace = data['namespace']
+        requested = data['pvc_name']
+        correlation_id = data['correlation_id']
+        candidates = []
+        for kind, tag, lookup in (
+                ('StatefulSet', const.Tag.STATEFULSET_ID_TAG, k8s_client.list_statefulset),
+                ('Deployment', const.Tag.DEPLOYMENT_ID_TAG, k8s_client.list_deployment)):
+            selector = '%s=%s' % (tag, correlation_id)
+            for workload in lookup(namespace, label_selector=selector).items:
+                if (workload.metadata.labels or {}).get(tag) != correlation_id:
+                    continue
+                spec = workload.spec
+                if workload.metadata.deletion_timestamp or spec.replicas == 0:
+                    continue
+                owner = '%s/%s' % (kind, workload.metadata.name)
+                pod_spec = spec.template.spec
+                for template in getattr(spec, 'volume_claim_templates', None) or []:
+                    name = template.metadata.name
+                    names = self._replica_names(workload, name)
+                    if requested == name or requested in names:
+                        candidates.append((owner, pod_spec, name, names, True))
+                for volume in pod_spec.volumes or []:
+                    claim = volume.persistent_volume_claim
+                    if claim and requested in (volume.name, claim.claim_name):
+                        candidates.append((owner, pod_spec, volume.name, [claim.claim_name], False))
+
+        if len(candidates) != 1:
+            matches = ['%s:%s' % (owner, volume) for owner, _, volume, _, _ in candidates]
+            raise exceptions.ValidationError(
+                attribute='pvc_name',
+                msg='Expected one active workload volume for %s/%s, PVC %s, found %s' % (
+                    namespace, correlation_id, requested, matches))
+        owner, pod_spec, volume, names, per_replica = candidates[0]
+        path = self._volume_path(pod_spec, volume, data.get('target_path'))
+        pvcs = self._claims(k8s_client, namespace, names)
+        LOG.info('[PackageDeploy] workload=%s volume=%s claims=%s PVC directory=%s', owner, volume, names, path)
+        return pvcs, per_replica, path
 
     def _target_nodes(self, k8s_client, namespace, pvcs):
         single_node_claims = {}
@@ -4879,8 +4963,13 @@ class PackageDeploy:
     def apply(self, data):
         k8s_client, cluster_info = self._get_k8s_client(data)
         namespace = data['namespace']
-        k8s_client.ensure_namespace(namespace)
-        pvcs, per_replica = self._target_pvcs(k8s_client, namespace, data['pvc_name'])
+        requested = data['pvc_name']
+        if data['correlation_id'].startswith(const.CmdbCI.WORKLOAD + '_'):
+            pvcs, per_replica, path = self._workload_target(k8s_client, data)
+            data = dict(data, pvc_name=pvcs[0].metadata.name, target_path=path)
+        else:
+            k8s_client.ensure_namespace(namespace)
+            pvcs, per_replica = self._target_pvcs(k8s_client, namespace, requested)
         nodes = self._target_nodes(k8s_client, namespace, pvcs)
         base_manifest, _ = self.to_resource(data, k8s_client, cluster_info)
 
@@ -4926,8 +5015,10 @@ class PackageDeploy:
                 msg='PackageDeploy in %s. Succeeded PVCs: %s. Failures: %s' % (
                     namespace, succeeded or '(none)', '; '.join(failures)))
 
+        # Preserve the selected replica for full-name callers. A template uses its first ordinal.
+        primary = requested if requested in jobs else pvcs[0].metadata.name
         return {
-            'job_name': jobs[data['pvc_name']][0],
+            'job_name': jobs[primary][0],
             'job_names': ','.join(name for name, _ in jobs.values()),
             'pvc_names': ','.join(jobs),
             'namespace': namespace,
